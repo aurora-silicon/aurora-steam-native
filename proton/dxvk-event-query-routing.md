@@ -1,0 +1,7 @@
+# D3D11 event query submission
+
+Apply `dxvk-event-query-routing.patch` to DXVK `71ec7b5be6c517db39bcca4d38f38a63f6ddbc56`, the revision in GE-Proton11-9. Build the DXVK DLLs for the architecture used by the application. Keep the D3D11 and DXGI libraries from the same build.
+
+When a D3D11 application ends an event query and flushes a single immediate command-stream chunk, the calling thread can record that chunk and submit it to Vulkan if both workers are idle. This reduces synchronization before the application polls the event. The submission queue keeps the active entry visible until completion processing has been handed off. External device-queue locks, presentation, sparse work, transfer synchronization, and latency tracking use the worker submission path.
+
+If an application first polls an event after at least a full submission queue of later work, the context keeps both workers available for overlap. Caller execution becomes eligible again after a queue's worth of submissions without another late first poll. Both decisions use DXVK's existing maximum number of queued command buffers.

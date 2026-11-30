@@ -1,0 +1,557 @@
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index b21f293..8999df3 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -91,6 +91,14 @@ namespace dxvk {
+     // Get query status directly from the query object
+     auto query = static_cast<D3D11Query*>(pAsync);
+     HRESULT hr = query->GetData(pData, GetDataFlags);
++    if ((hr == S_OK || hr == S_FALSE) && query->HasEndSubmission()) {
++      D3D10DeviceLock lock = LockContext();
++      uint64_t ended = query->TakeEndSubmission();
++      // A first poll more than a full submission queue behind its End indicates
++      // that the application can overlap recording and submission with work.
++      if (ended && m_submissionId >= ended && m_submissionId - ended >= MaxNumQueuedCommandBuffers)
++        m_workerUntil = m_submissionId + MaxNumQueuedCommandBuffers;
++    }
+     
+     // If we're likely going to spin on the asynchronous object,
+     // flush the context so that we're keeping the GPU busy.
+@@ -140,6 +148,11 @@ namespace dxvk {
+     
+     auto query = static_cast<D3D11Query*>(pAsync);
+ 
++    if (query->IsEvent()) {
++      m_eventSubmission = m_submissionId + 1;
++      query->TrackEndSubmission(m_eventSubmission);
++    }
++
+     if (unlikely(!query->DoEnd())) {
+       EmitCs([cQuery = Com<D3D11Query, false>(query)]
+       (DxvkContext* ctx) {
+@@ -1128,6 +1141,10 @@ namespace dxvk {
+       ctx->flushCommandList(&debugLabel, cSubmissionId);
+     });
+ 
++    // Replaying a single immediate chunk can avoid two thread handoffs before
++    // the application waits on its event. Keep multi-chunk flushes asynchronous.
++    if (m_eventSubmission == submissionId && m_csSeqNum == m_flushSeqNum && submissionId > m_workerUntil)
++      m_csChunk->allowCallerExecution();
+     FlushCsChunk();
+ 
+     // Notify flush tracker about the flush
+diff --git a/src/d3d11/d3d11_context_imm.h b/src/d3d11/d3d11_context_imm.h
+index 61d4f80..b321232 100644
+--- a/src/d3d11/d3d11_context_imm.h
++++ b/src/d3d11/d3d11_context_imm.h
+@@ -128,6 +128,8 @@ namespace dxvk {
+     uint64_t                m_submissionId = 0ull;
+ 
+     uint64_t                m_flushSeqNum = 0ull;
++    uint64_t                m_eventSubmission = 0ull;
++    uint64_t                m_workerUntil = 0ull;
+     GpuFlushTracker         m_flushTracker;
+ 
+     Rc<sync::Fence>         m_stagingBufferFence;
+diff --git a/src/d3d11/d3d11_query.h b/src/d3d11/d3d11_query.h
+index b990f2a..c200dc3 100644
+--- a/src/d3d11/d3d11_query.h
++++ b/src/d3d11/d3d11_query.h
+@@ -48,7 +48,20 @@ namespace dxvk {
+             void*                             pData,
+             UINT                              GetDataFlags);
+     
++    void TrackEndSubmission(uint64_t id) {
++      m_endSubmission.store(id, std::memory_order_relaxed);
++    }
++
++    bool HasEndSubmission() const {
++      return m_endSubmission.load(std::memory_order_relaxed) != 0;
++    }
++
++    uint64_t TakeEndSubmission() {
++      return m_endSubmission.exchange(0, std::memory_order_relaxed);
++    }
++
+     void DoDeferredEnd() {
++      TrackEndSubmission(0);
+       m_state = D3D11_VK_QUERY_ENDED;
+       m_resetCtr.fetch_add(1);
+     }
+@@ -108,6 +121,7 @@ namespace dxvk {
+ 
+     D3D10Query m_d3d10;
+ 
++    std::atomic<uint64_t> m_endSubmission = { 0u };
+     uint32_t m_stallMask = 0;
+     bool     m_stallFlag = false;
+ 
+diff --git a/src/dxvk/dxvk_cmdlist.h b/src/dxvk/dxvk_cmdlist.h
+index 38891eb..1e0f801 100644
+--- a/src/dxvk/dxvk_cmdlist.h
++++ b/src/dxvk/dxvk_cmdlist.h
+@@ -248,6 +248,17 @@ namespace dxvk {
+     
+     DxvkCommandList(DxvkDevice* device);
+     ~DxvkCommandList();
++
++    bool canSubmitInline() const {
++      if (m_cmdSubmissions.size() != 1 || !m_waitSemaphores.empty()
++       || m_wsiSemaphores.acquire || m_wsiSemaphores.present)
++        return false;
++
++      const auto& cmd = m_cmdSubmissions.front();
++      return !cmd.sparseBind && !cmd.syncSdma
++          && !cmd.cmdBuffers[uint32_t(DxvkCmdBuffer::SdmaBarriers)]
++          && !cmd.cmdBuffers[uint32_t(DxvkCmdBuffer::SdmaBuffer)];
++    }
+     
+     /**
+      * \brief Submits command list
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index 045ad84..c905c3e 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -183,7 +183,7 @@ namespace dxvk {
+       m_latencyTracker->notifyCsRenderEnd(m_latencyFrameId);
+ 
+     m_device->submitCommandList(this->endRecording(reason),
+-      m_latencyTracker, m_latencyFrameId, submissionId);
++      m_latencyTracker, m_latencyFrameId, submissionId, m_callerSubmission);
+ 
+     // Ensure that subsequent submissions do not see the tracker.
+     // It is important to hide certain internal submissions in
+diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
+index aa5f9f1..2c4387e 100644
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -91,6 +91,10 @@ namespace dxvk {
+     void endLatencyTracking(
+       const Rc<DxvkLatencyTracker>&     tracker);
+ 
++    void setCallerSubmission(bool enabled) {
++      m_callerSubmission = enabled;
++    }
++
+     /**
+      * \brief Flushes command buffer
+      * 
+@@ -1404,6 +1408,7 @@ namespace dxvk {
+     Rc<DxvkLatencyTracker>  m_latencyTracker;
+     uint64_t                m_latencyFrameId = 0u;
+     bool                    m_endLatencyTracking = false;
++    bool                    m_callerSubmission = false;
+ 
+     DxvkImplicitResolveTracker  m_implicitResolves;
+ 
+diff --git a/src/dxvk/dxvk_cs.cpp b/src/dxvk/dxvk_cs.cpp
+index 06f6aa4..fa471d0 100644
+--- a/src/dxvk/dxvk_cs.cpp
++++ b/src/dxvk/dxvk_cs.cpp
+@@ -115,18 +115,42 @@ namespace dxvk {
+   
+   
+   uint64_t DxvkCsThread::dispatchChunk(DxvkCsChunkRef&& chunk) {
+-    uint64_t seq;
+-
+-    { std::unique_lock<dxvk::mutex> lock(m_mutex);
+-      seq = ++m_queueOrdered.seqDispatch;
++    std::unique_lock lock(m_mutex);
++    uint64_t seq = ++m_queueOrdered.seqDispatch;
+ 
++    if (!chunk->allowsCallerExecution() || !m_workerParked || m_callerActive
++     || m_stopped.load() || !m_queueOrdered.queue.empty() || !m_queueHighPrio.queue.empty()) {
+       auto& entry = m_queueOrdered.queue.emplace_back();
+       entry.chunk = std::move(chunk);
+       entry.seq = seq;
+-
+       m_condOnAdd.notify_one();
++      return seq;
+     }
+-    
++
++    m_callerActive = true;
++    lock.unlock();
++    auto release = [&] {
++      m_context->setCallerSubmission(false);
++      lock.lock();
++      m_callerActive = false;
++      m_condOnAdd.notify_one();
++    };
++
++    try {
++      m_context->setCallerSubmission(true);
++      m_context->addStatCtr(DxvkStatCounter::CsChunkCount, 1);
++      chunk->executeAll(m_context.ptr());
++      chunk = DxvkCsChunkRef();
++
++      std::lock_guard counterLock(m_counterMutex);
++      m_seqOrdered.store(seq);
++      m_condOnSync.notify_all();
++    } catch (...) {
++      release();
++      throw;
++    }
++
++    release();
+     return seq;
+   }
+ 
+@@ -202,11 +226,11 @@ namespace dxvk {
+       while (!m_stopped.load()) {
+         { std::unique_lock<dxvk::mutex> lock(m_mutex);
+ 
+-          auto pred = [this] { return
+-              !m_queueOrdered.queue.empty()
+-              || !m_queueHighPrio.queue.empty()
+-              || m_stopped.load();
++          auto pred = [this] {
++            return !m_callerActive && (!m_queueOrdered.queue.empty()
++                || !m_queueHighPrio.queue.empty() || m_stopped.load());
+           };
++          m_workerParked = true;
+ 
+           if (unlikely(!pred())) {
+             auto t0 = dxvk::high_resolution_clock::now();
+@@ -219,6 +243,7 @@ namespace dxvk {
+             m_device->addStatCtr(DxvkStatCounter::CsIdleTicks, std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+           }
+ 
++          m_workerParked = false;
+           std::swap(ordered, m_queueOrdered.queue);
+           std::swap(highPrio, m_queueHighPrio.queue);
+ 
+diff --git a/src/dxvk/dxvk_cs.h b/src/dxvk/dxvk_cs.h
+index b4d98c3..a0e02a8 100644
+--- a/src/dxvk/dxvk_cs.h
++++ b/src/dxvk/dxvk_cs.h
+@@ -183,6 +183,7 @@ namespace dxvk {
+     /// Indicates that the submitted chunk will
+     /// no longer be needed after one submission.
+     SingleUse,
++    AllowCallerExecution,
+   };
+ 
+   using DxvkCsChunkFlags = Flags<DxvkCsChunkFlag>;
+@@ -308,6 +309,15 @@ namespace dxvk {
+      * \param [in] ctx The context
+      */
+     void executeAll(DxvkContext* ctx);
++
++    void allowCallerExecution() {
++      if (m_flags.test(DxvkCsChunkFlag::SingleUse))
++        m_flags.set(DxvkCsChunkFlag::AllowCallerExecution);
++    }
++
++    bool allowsCallerExecution() const {
++      return m_flags.test(DxvkCsChunkFlag::AllowCallerExecution);
++    }
+     
+     /**
+      * \brief Resets chunk
+@@ -582,6 +592,8 @@ namespace dxvk {
+ 
+     std::atomic<bool>           m_stopped     = { false };
+     std::atomic<bool>           m_hasHighPrio = { false };
++    bool                        m_workerParked = false;
++    bool                        m_callerActive = false;
+ 
+     alignas(CACHE_LINE_SIZE)
+     dxvk::mutex                 m_mutex;
+diff --git a/src/dxvk/dxvk_device.cpp b/src/dxvk/dxvk_device.cpp
+index 7bdd651..c8a432d 100644
+--- a/src/dxvk/dxvk_device.cpp
++++ b/src/dxvk/dxvk_device.cpp
+@@ -630,18 +630,20 @@ namespace dxvk {
+     const Rc<DxvkCommandList>&      commandList,
+     const Rc<DxvkLatencyTracker>&   tracker,
+           uint64_t                  frameId,
+-          uint64_t                  submissionId) {
++          uint64_t                  submissionId,
++            bool                      callerSubmission) {
+     DxvkSubmitInfo submitInfo = { };
+     submitInfo.cmdList = commandList;
++    submitInfo.callerSubmission = callerSubmission;
+ 
+     DxvkLatencyInfo latencyInfo;
+     latencyInfo.tracker = tracker;
+     latencyInfo.frameId = frameId;
+ 
+-    m_submissionQueue.submit(submitInfo, latencyInfo, submissionId);
+-
+-    std::lock_guard<sync::Spinlock> statLock(m_statLock);
+-    m_statCounters.merge(commandList->statCounters());
++    { std::lock_guard<sync::Spinlock> lock(m_statLock);
++      m_statCounters.merge(commandList->statCounters());
++    }
++    m_submissionQueue.submit(std::move(submitInfo), std::move(latencyInfo), submissionId);
+   }
+   
+   
+diff --git a/src/dxvk/dxvk_device.h b/src/dxvk/dxvk_device.h
+index af23403..e30f609 100644
+--- a/src/dxvk/dxvk_device.h
++++ b/src/dxvk/dxvk_device.h
+@@ -676,7 +676,8 @@ namespace dxvk {
+       const Rc<DxvkCommandList>&      commandList,
+       const Rc<DxvkLatencyTracker>&   tracker,
+             uint64_t                  frameId,
+-            uint64_t                  submissionId);
++            uint64_t                  submissionId,
++            bool                      callerSubmission = false);
+ 
+     /**
+      * \brief Locks submission queue
+diff --git a/src/dxvk/dxvk_queue.cpp b/src/dxvk/dxvk_queue.cpp
+index 221f444..5f7b596 100644
+--- a/src/dxvk/dxvk_queue.cpp
++++ b/src/dxvk/dxvk_queue.cpp
+@@ -59,6 +59,18 @@ namespace dxvk {
+     entry.submit = std::move(submitInfo);
+     entry.latency = std::move(latencyInfo);
+ 
++    std::unique_lock queueLock(m_mutexQueue, std::defer_lock);
++    if (entry.submit.callerSubmission && !entry.latency.tracker && !m_callback
++     && m_submitQueue.empty() && m_lastError.load() == VK_SUCCESS && !m_stopped.load()
++     && entry.submit.cmdList->canSubmitInline() && !m_externalQueueHeld.load() && queueLock.try_lock()) {
++      // Keep the head visible to waitForIdle and to producers until retirement.
++      m_submitQueue.emplace();
++      m_callerActive = true;
++      lock.unlock();
++      processEntry(std::move(entry), std::move(queueLock));
++      return;
++    }
++
+     m_submitQueue.push(std::move(entry));
+     m_appendCond.notify_all();
+   }
+@@ -109,6 +121,7 @@ namespace dxvk {
+ 
+   void DxvkSubmissionQueue::lockDeviceQueue() {
+     m_mutexQueue.lock();
++    m_externalQueueHeld.store(true);
+ 
+     if (m_callback)
+       m_callback(true);
+@@ -119,6 +132,7 @@ namespace dxvk {
+     if (m_callback)
+       m_callback(false);
+ 
++    m_externalQueueHeld.store(false);
+     m_mutexQueue.unlock();
+   }
+ 
+@@ -126,8 +140,6 @@ namespace dxvk {
+   void DxvkSubmissionQueue::submitCmdLists() {
+     env::setThreadName("dxvk-submit");
+ 
+-    uint64_t trackedSubmitId = 0u;
+-    uint64_t trackedPresentId = 0u;
+ 
+     while (!m_stopped.load()) {
+       DxvkSubmitEntry entry;
+@@ -135,7 +147,7 @@ namespace dxvk {
+       { std::unique_lock<dxvk::mutex> lock(m_mutex);
+ 
+         m_appendCond.wait(lock, [this] {
+-          return m_stopped.load() || !m_submitQueue.empty();
++          return m_stopped.load() || (!m_callerActive && !m_submitQueue.empty());
+         });
+ 
+         if (m_stopped.load())
+@@ -144,81 +156,91 @@ namespace dxvk {
+         entry = std::move(m_submitQueue.front());
+       }
+ 
+-      // Submit command buffer to device. Don't submit anything after
+-      // device loss so that drivers get a chance to recover
+-      VkResult status = m_lastError;
+-
+-      if (status != VK_ERROR_DEVICE_LOST) {
+-        std::lock_guard<dxvk::mutex> lock(m_mutexQueue);
+-
+-        if (m_callback)
+-          m_callback(true);
+-
+-        if (entry.submit.cmdList != nullptr) {
+-          if (entry.latency.tracker) {
+-            entry.latency.tracker->notifyQueueSubmit(entry.latency.frameId);
+-
+-            if (!trackedSubmitId && entry.latency.frameId > trackedPresentId)
+-              trackedSubmitId = entry.latency.frameId;
+-          }
+-
+-          status = entry.submit.cmdList->submit(
+-            m_semaphores, m_timelines, trackedSubmitId);
+-          entry.timelines = m_timelines;
+-        } else if (entry.present.presenter != nullptr) {
+-          if (entry.latency.tracker)
+-            entry.latency.tracker->notifyQueuePresentBegin(entry.latency.frameId);
+-
+-          status = entry.present.presenter->presentImage(
+-            entry.present.frameId, entry.latency.tracker,
+-            entry.present.rects.size(), entry.present.rects.data());
+-
+-          if (entry.latency.tracker) {
+-            entry.latency.tracker->notifyQueuePresentEnd(
+-              entry.latency.frameId, status);
+-
+-            trackedPresentId = entry.latency.frameId;
+-            trackedSubmitId = 0u;
+-          }
+-        }
+-
+-        if (m_callback)
+-          m_callback(false);
+-      }
+-
+-      if (entry.timeline)
+-        m_submitTimeline.signal(entry.timeline);
+-
+-      if (status == VK_ERROR_DEVICE_LOST && m_checkpoints)
+-        m_checkpoints->printHangInfo();
+-
+-      // On success, pass it on to the queue thread
+-      { std::unique_lock<dxvk::mutex> lock(m_mutex);
+-
+-        bool doForward = (status == VK_SUCCESS) ||
+-          (entry.present.presenter && status != VK_ERROR_DEVICE_LOST);
+-
+-        if (doForward) {
+-          m_finishQueue.push(std::move(entry));
+-        } else {
+-          Logger::err(str::format("DxvkSubmissionQueue: Command submission failed: ", status));
+-          m_lastError = status;
+-
+-          if (status != VK_ERROR_DEVICE_LOST)
+-            m_device->waitForIdle();
+-        }
+-
+-        m_submitQueue.pop();
+-        m_submitCond.notify_all();
+-      }
+-
+-      // Good time to invoke allocator tasks now since we
+-      // expect this to get called somewhat periodically.
+-      m_device->m_objects.memoryManager().performTimedTasks();
++      processEntry(std::move(entry), std::unique_lock(m_mutexQueue, std::defer_lock));
+     }
+   }
+-  
+-  
++
++
++  void DxvkSubmissionQueue::processEntry(
++          DxvkSubmitEntry entry, std::unique_lock<dxvk::mutex> queueLock) {
++    // Submit command buffer to device. Don't submit anything after
++    // device loss so that drivers get a chance to recover
++    const bool fromCaller = queueLock.owns_lock();
++    VkResult status = m_lastError;
++
++    if (status != VK_ERROR_DEVICE_LOST) {
++      if (!queueLock.owns_lock())
++        queueLock.lock();
++
++      if (m_callback)
++        m_callback(true);
++
++      if (entry.submit.cmdList != nullptr) {
++        if (entry.latency.tracker) {
++          entry.latency.tracker->notifyQueueSubmit(entry.latency.frameId);
++
++          if (!m_trackedSubmitId && entry.latency.frameId > m_trackedPresentId)
++            m_trackedSubmitId = entry.latency.frameId;
++        }
++
++        status = entry.submit.cmdList->submit(
++          m_semaphores, m_timelines, m_trackedSubmitId);
++        entry.timelines = m_timelines;
++      } else if (entry.present.presenter != nullptr) {
++        if (entry.latency.tracker)
++          entry.latency.tracker->notifyQueuePresentBegin(entry.latency.frameId);
++
++        status = entry.present.presenter->presentImage(
++          entry.present.frameId, entry.latency.tracker,
++          entry.present.rects.size(), entry.present.rects.data());
++
++        if (entry.latency.tracker) {
++          entry.latency.tracker->notifyQueuePresentEnd(
++            entry.latency.frameId, status);
++
++          m_trackedPresentId = entry.latency.frameId;
++          m_trackedSubmitId = 0u;
++        }
++      }
++
++      if (m_callback)
++        m_callback(false);
++    }
++
++    if (status != VK_SUCCESS && status != VK_ERROR_DEVICE_LOST && entry.submit.cmdList) {
++      auto vk = m_device->vkd();
++      if (vk->vkDeviceWaitIdle(vk->device()) != VK_SUCCESS)
++        status = VK_ERROR_DEVICE_LOST;
++    }
++    if (queueLock.owns_lock())
++      queueLock.unlock();
++
++    if (entry.timeline)
++      m_submitTimeline.signal(entry.timeline);
++
++    if (status == VK_ERROR_DEVICE_LOST && m_checkpoints)
++      m_checkpoints->printHangInfo();
++
++    // The allocator has a single maintenance deadline. The reserved queue head
++    // keeps it exclusive until this entry is forwarded and retired.
++    m_device->m_objects.memoryManager().performTimedTasks();
++    std::lock_guard lock(m_mutex);
++    if (status == VK_SUCCESS || (entry.present.presenter && status != VK_ERROR_DEVICE_LOST)) {
++      m_finishQueue.push(std::move(entry));
++    } else {
++      Logger::err(str::format("DxvkSubmissionQueue: Command submission failed: ", status));
++      m_lastError = status;
++      m_finishCond.notify_all();
++    }
++    m_submitQueue.pop();
++    if (fromCaller) {
++      m_callerActive = false;
++      m_appendCond.notify_all();
++    }
++    m_submitCond.notify_all();
++  }
++
++
+   void DxvkSubmissionQueue::finishCmdLists() {
+     env::setThreadName("dxvk-queue");
+ 
+diff --git a/src/dxvk/dxvk_queue.h b/src/dxvk/dxvk_queue.h
+index bd3ddf0..cd5368c 100644
+--- a/src/dxvk/dxvk_queue.h
++++ b/src/dxvk/dxvk_queue.h
+@@ -25,6 +25,7 @@ namespace dxvk {
+    */
+   struct DxvkSubmitInfo {
+     Rc<DxvkCommandList> cmdList;
++    bool callerSubmission = false;
+   };
+   
+   
+@@ -206,12 +207,18 @@ namespace dxvk {
+     std::queue<DxvkSubmitEntry> m_submitQueue;
+     std::queue<DxvkSubmitEntry> m_finishQueue;
+ 
++    bool m_callerActive = false;
++    std::atomic<bool> m_externalQueueHeld = { false };
++    uint64_t m_trackedSubmitId = 0u;
++    uint64_t m_trackedPresentId = 0u;
++
+     dxvk::thread                m_submitThread;
+     dxvk::thread                m_finishThread;
+ 
+     sync::Fence                 m_submitTimeline;
+ 
+     void submitCmdLists();
++    void processEntry(DxvkSubmitEntry entry, std::unique_lock<dxvk::mutex> queueLock);
+ 
+     void finishCmdLists();
+     
