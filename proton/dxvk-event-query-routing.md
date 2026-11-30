@@ -9,3 +9,5 @@ If an application first polls an event after at least a full submission queue of
 When caller execution retires an entry, it wakes a parked recording or submission worker if that worker has queued work or is stopping. GPU completion and synchronization waiters continue to receive their usual notifications.
 
 A caller submission reserves the queue with the existing caller-active flag, which backpressure and synchronization count, instead of a placeholder queue entry. When no shader stage has a binding left to clear, the context skips the null-binding cleanup command and clears the stages' dirty flags.
+
+Each command list records the graphics timeline value of its submission under the context's tracking ID. A command list that uploads out of order to a resource an earlier command list used waits for that value on the queue's own timeline, so the context no longer signals a separate semaphore on every submission. The record holds twice DXVK's maximum number of queued command buffers, so an entry that a later command list replaced belongs to a completed one.

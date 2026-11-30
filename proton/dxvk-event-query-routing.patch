@@ -101,11 +101,128 @@ index b990f2a..c200dc3 100644
      uint32_t m_stallMask = 0;
      bool     m_stallFlag = false;
  
+diff --git a/src/dxvk/dxvk_cmdlist.cpp b/src/dxvk/dxvk_cmdlist.cpp
+index 108ce64..496a245 100644
+--- a/src/dxvk/dxvk_cmdlist.cpp
++++ b/src/dxvk/dxvk_cmdlist.cpp
+@@ -288,6 +288,16 @@ namespace dxvk {
+           m_commandSubmission.waitSemaphore(m_waitSemaphores[i].fence->handle(),
+             m_waitSemaphores[i].value, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT);
+         }
++
++        // Wait for the earlier command list that last used a
++        // resource this one transfers to out of order
++        uint64_t trackingValue = m_trackingWaitId
++          ? m_trackingTimeline->lookup(m_trackingWaitId) : 0u;
++
++        if (trackingValue) {
++          m_commandSubmission.waitSemaphore(semaphores.graphics,
++            trackingValue, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT);
++        }
+       }
+ 
+       if (sparseBind) {
+@@ -384,6 +394,10 @@ namespace dxvk {
+       }
+     }
+ 
++    // Later command lists of the context may wait for this one
++    if (m_trackingTimeline)
++      m_trackingTimeline->record(m_trackingId, timelines.graphics);
++
+     return VK_SUCCESS;
+   }
+   
+@@ -497,6 +511,9 @@ namespace dxvk {
+     m_waitSemaphores.clear();
+     m_signalSemaphores.clear();
+ 
++    m_trackingTimeline = nullptr;
++    m_trackingWaitId = 0u;
++
+     m_cmdSubmissions.clear();
+     m_cmdSparseBinds.clear();
+ 
 diff --git a/src/dxvk/dxvk_cmdlist.h b/src/dxvk/dxvk_cmdlist.h
-index 38891eb..1e0f801 100644
+index 38891eb..d7c0d3e 100644
 --- a/src/dxvk/dxvk_cmdlist.h
 +++ b/src/dxvk/dxvk_cmdlist.h
-@@ -248,6 +248,17 @@ namespace dxvk {
+@@ -233,9 +233,73 @@ namespace dxvk {
+   };
+ 
+ 
++  /**
++   * \brief Submission timeline values of a context's command lists
++   *
++   * A context tags each command list with a tracking ID. A command list
++   * that transfers to a resource out of order has to wait for the earlier
++   * command list that last used it. Each command list records the graphics
++   * timeline value of its submission here, so that the wait can use the
++   * queue's own timeline semaphore. Only accessed while submitting, which
++   * the submission queue serializes.
++   */
++  class DxvkTrackingTimeline : public RcObject {
++    // At most MaxNumQueuedCommandBuffers command lists are pending at once,
++    // so an entry replaced by a later command list belongs to one that has
++    // completed.
++    constexpr static size_t EntryCount = 2u * MaxNumQueuedCommandBuffers;
++  public:
++
++    /**
++     * \brief Records a submitted command list
++     *
++     * \param [in] trackingId Tracking ID of the command list
++     * \param [in] value Graphics timeline value its submission signals
++     */
++    void record(uint64_t trackingId, uint64_t value) {
++      m_entries[trackingId % EntryCount] = { trackingId, value };
++      m_lastValue = value;
++    }
++
++    /**
++     * \brief Queries the timeline value to wait for
++     *
++     * \param [in] trackingId Tracking ID of a command list
++     *    submitted earlier than the one being submitted
++     * \returns Graphics timeline value to wait for, or 0
++     *    if the command list is known to have completed
++     */
++    uint64_t lookup(uint64_t trackingId) const {
++      const auto& entry = m_entries[trackingId % EntryCount];
++
++      if (entry.trackingId == trackingId)
++        return entry.value;
++
++      // A later command list replaced the entry
++      if (entry.trackingId > trackingId)
++        return 0u;
++
++      // Not recorded, which submission order rules out.
++      // Wait for everything submitted so far.
++      return m_lastValue;
++    }
++
++  private:
++
++    struct Entry {
++      uint64_t trackingId = 0u;
++      uint64_t value      = 0u;
++    };
++
++    std::array<Entry, EntryCount> m_entries = { };
++    uint64_t m_lastValue = 0u;
++
++  };
++
++
+   /**
+    * \brief Command list
+-   * 
++   *
+    * Stores a command buffer that a context can use to record Vulkan
+    * commands. The command list shall also reference the resources
+    * used by the recorded commands for automatic lifetime tracking.
+@@ -248,6 +312,17 @@ namespace dxvk {
      
      DxvkCommandList(DxvkDevice* device);
      ~DxvkCommandList();
@@ -123,11 +240,69 @@ index 38891eb..1e0f801 100644
      
      /**
       * \brief Submits command list
+@@ -1328,6 +1403,19 @@ namespace dxvk {
+       m_trackingId = id;
+     }
+ 
++    /**
++     * \brief Sets the context's tracking timeline
++     *
++     * The submission records this command list's graphics timeline
++     * value there, and first waits for the given earlier command list.
++     * \param [in] timeline Tracking timeline of the recording context
++     * \param [in] waitId Tracking ID to wait for, or 0
++     */
++    void setTrackingTimeline(Rc<DxvkTrackingTimeline> timeline, uint64_t waitId) {
++      m_trackingTimeline = std::move(timeline);
++      m_trackingWaitId = waitId;
++    }
++
+     void setDescriptorSyncHandle(sync::SyncPoint syncHandle) {
+       m_descriptorSync = std::move(syncHandle);
+     }
+@@ -1369,6 +1457,9 @@ namespace dxvk {
+     PresenterSync             m_wsiSemaphores = { };
+     uint64_t                  m_trackingId = 0u;
+ 
++    Rc<DxvkTrackingTimeline>  m_trackingTimeline;
++    uint64_t                  m_trackingWaitId = 0u;
++
+     DxvkObjectTracker         m_objectTracker;
+     DxvkSignalTracker         m_signalTracker;
+     DxvkStatCounters          m_statCounters;
 diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
-index 045ad84..c905c3e 100644
+index 045ad84..5d0b8d1 100644
 --- a/src/dxvk/dxvk_context.cpp
 +++ b/src/dxvk/dxvk_context.cpp
-@@ -183,7 +183,7 @@ namespace dxvk {
+@@ -75,8 +75,8 @@ namespace dxvk {
+     if (m_device->debugFlags().test(DxvkDebugFlag::Capture))
+       m_features.set(DxvkContextFeature::DebugUtils);
+ 
+-    // Create timeline semaphore for resource tracking IDs
+-    m_trackingFence = m_device->createFence(DxvkFenceCreateInfo());
++    // Graphics timeline values of submitted command lists, by tracking ID
++    m_trackingTimeline = new DxvkTrackingTimeline();
+ 
+     // Set up renderdoc capture helper
+     if (m_device->debugFlags().test(DxvkDebugFlag::Capture))
+@@ -163,12 +163,10 @@ namespace dxvk {
+   void DxvkContext::flushCommandList(
+     const VkDebugUtilsLabelEXT*       reason,
+           uint64_t                    submissionId) {
+-    // If necessary, block any async queue on previous command completion
+-    if (m_submitWaitId)
+-      m_cmd->waitFence(m_trackingFence, std::exchange(m_submitWaitId, 0ull));
+-
+-    // Signal tracking timeline to current tracking ID
+-    m_cmd->signalFence(m_trackingFence, m_trackingId);
++    // If necessary, block any async queue on previous command completion.
++    // The submission resolves this to a value on the queue's own timeline,
++    // which saves signaling a separate semaphore on every submission.
++    m_cmd->setTrackingTimeline(m_trackingTimeline, std::exchange(m_submitWaitId, 0ull));
+     m_submitLastId = m_trackingId;
+ 
+     // Flush pending descriptor updates and assign the sync
+@@ -183,7 +181,7 @@ namespace dxvk {
        m_latencyTracker->notifyCsRenderEnd(m_latencyFrameId);
  
      m_device->submitCommandList(this->endRecording(reason),
@@ -137,7 +312,7 @@ index 045ad84..c905c3e 100644
      // Ensure that subsequent submissions do not see the tracker.
      // It is important to hide certain internal submissions in
 diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
-index aa5f9f1..2c4387e 100644
+index aa5f9f1..c8b329f 100644
 --- a/src/dxvk/dxvk_context.h
 +++ b/src/dxvk/dxvk_context.h
 @@ -91,6 +91,10 @@ namespace dxvk {
@@ -151,6 +326,15 @@ index aa5f9f1..2c4387e 100644
      /**
       * \brief Flushes command buffer
       * 
+@@ -1342,7 +1346,7 @@ namespace dxvk {
+     uint64_t                m_trackingId = 0u;
+     uint64_t                m_submitWaitId = 0u;
+     uint64_t                m_submitLastId = 0u;
+-    Rc<DxvkFence>           m_trackingFence;
++    Rc<DxvkTrackingTimeline> m_trackingTimeline;
+ 
+     uint32_t                m_renderPassIndex = 0u;
+     uint32_t                m_unsynchronizedDrawCount = 0u;
 @@ -1404,6 +1408,7 @@ namespace dxvk {
      Rc<DxvkLatencyTracker>  m_latencyTracker;
      uint64_t                m_latencyFrameId = 0u;
