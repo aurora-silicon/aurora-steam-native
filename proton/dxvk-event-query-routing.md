@@ -5,3 +5,5 @@ Apply `dxvk-event-query-routing.patch` to DXVK `71ec7b5be6c517db39bcca4d38f38a63
 When a D3D11 application ends an event query and flushes a single immediate command-stream chunk, the calling thread can record that chunk and submit it to Vulkan if both workers are idle. This reduces synchronization before the application polls the event. The submission queue keeps the active entry visible until completion processing has been handed off. External device-queue locks, presentation, sparse work, transfer synchronization, and latency tracking use the worker submission path.
 
 If an application first polls an event after at least a full submission queue of later work, the context keeps both workers available for overlap. Caller execution becomes eligible again after a queue's worth of submissions without another late first poll. Both decisions use DXVK's existing maximum number of queued command buffers.
+
+When caller execution retires an entry, it wakes a parked recording or submission worker if that worker has queued work or is stopping. GPU completion and synchronization waiters continue to receive their usual notifications.

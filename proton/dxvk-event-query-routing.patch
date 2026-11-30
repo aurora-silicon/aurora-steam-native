@@ -145,10 +145,10 @@ index aa5f9f1..2c4387e 100644
      DxvkImplicitResolveTracker  m_implicitResolves;
  
 diff --git a/src/dxvk/dxvk_cs.cpp b/src/dxvk/dxvk_cs.cpp
-index 06f6aa4..fa471d0 100644
+index 06f6aa4..76b2c1d 100644
 --- a/src/dxvk/dxvk_cs.cpp
 +++ b/src/dxvk/dxvk_cs.cpp
-@@ -115,18 +115,42 @@ namespace dxvk {
+@@ -115,18 +115,43 @@ namespace dxvk {
    
    
    uint64_t DxvkCsThread::dispatchChunk(DxvkCsChunkRef&& chunk) {
@@ -176,7 +176,8 @@ index 06f6aa4..fa471d0 100644
 +      m_context->setCallerSubmission(false);
 +      lock.lock();
 +      m_callerActive = false;
-+      m_condOnAdd.notify_one();
++      if (m_stopped.load() || !m_queueOrdered.queue.empty() || !m_queueHighPrio.queue.empty())
++        m_condOnAdd.notify_one();
 +    };
 +
 +    try {
@@ -197,7 +198,7 @@ index 06f6aa4..fa471d0 100644
      return seq;
    }
  
-@@ -202,11 +226,11 @@ namespace dxvk {
+@@ -202,11 +227,11 @@ namespace dxvk {
        while (!m_stopped.load()) {
          { std::unique_lock<dxvk::mutex> lock(m_mutex);
  
@@ -213,7 +214,7 @@ index 06f6aa4..fa471d0 100644
  
            if (unlikely(!pred())) {
              auto t0 = dxvk::high_resolution_clock::now();
-@@ -219,6 +243,7 @@ namespace dxvk {
+@@ -219,6 +244,7 @@ namespace dxvk {
              m_device->addStatCtr(DxvkStatCounter::CsIdleTicks, std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
            }
  
@@ -303,7 +304,7 @@ index af23403..e30f609 100644
      /**
       * \brief Locks submission queue
 diff --git a/src/dxvk/dxvk_queue.cpp b/src/dxvk/dxvk_queue.cpp
-index 221f444..5f7b596 100644
+index 221f444..efafec0 100644
 --- a/src/dxvk/dxvk_queue.cpp
 +++ b/src/dxvk/dxvk_queue.cpp
 @@ -59,6 +59,18 @@ namespace dxvk {
@@ -359,7 +360,7 @@ index 221f444..5f7b596 100644
          });
  
          if (m_stopped.load())
-@@ -144,81 +156,91 @@ namespace dxvk {
+@@ -144,81 +156,92 @@ namespace dxvk {
          entry = std::move(m_submitQueue.front());
        }
  
@@ -515,7 +516,8 @@ index 221f444..5f7b596 100644
 +    m_submitQueue.pop();
 +    if (fromCaller) {
 +      m_callerActive = false;
-+      m_appendCond.notify_all();
++      if (m_stopped.load() || !m_submitQueue.empty())
++        m_appendCond.notify_all();
 +    }
 +    m_submitCond.notify_all();
 +  }
