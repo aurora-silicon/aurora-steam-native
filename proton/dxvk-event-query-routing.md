@@ -7,3 +7,5 @@ When a D3D11 application ends an event query and flushes a single immediate comm
 If an application first polls an event after at least a full submission queue of later work, the context keeps both workers available for overlap. Caller execution becomes eligible again after a queue's worth of submissions without another late first poll. Both decisions use DXVK's existing maximum number of queued command buffers.
 
 When caller execution retires an entry, it wakes a parked recording or submission worker if that worker has queued work or is stopping. GPU completion and synchronization waiters continue to receive their usual notifications.
+
+A caller submission reserves the queue with the existing caller-active flag, which backpressure and synchronization count, instead of a placeholder queue entry. When no shader stage has a binding left to clear, the context skips the null-binding cleanup command and clears the stages' dirty flags.

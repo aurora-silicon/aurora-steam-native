@@ -1,5 +1,5 @@
 diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
-index b21f293..8999df3 100644
+index b21f293..61cfc13 100644
 --- a/src/d3d11/d3d11_context_imm.cpp
 +++ b/src/d3d11/d3d11_context_imm.cpp
 @@ -91,6 +91,14 @@ namespace dxvk {
@@ -29,7 +29,22 @@ index b21f293..8999df3 100644
      if (unlikely(!query->DoEnd())) {
        EmitCs([cQuery = Com<D3D11Query, false>(query)]
        (DxvkContext* ctx) {
-@@ -1128,6 +1141,10 @@ namespace dxvk {
+@@ -990,6 +1003,14 @@ namespace dxvk {
+     // DXVK context also reset the corresponding dirty bits *before* performing the
+     // bind operation, or otherwise an implicit flush can potentially override them.
+     auto& dirtyState = m_state.lazy.bindingsDirty;
++    bool hasDirtyBindings = false;
++    for (uint32_t i = 0; i < D3D11ShaderTypeCount; i++)
++      hasDirtyBindings |= !dirtyState[D3D11ShaderType(i)].empty();
++
++    if (!hasDirtyBindings) {
++      m_state.lazy.shadersDirty = 0u;
++      return;
++    }
+ 
+     EmitCs<false>([
+       cDirtyState = dirtyState
+@@ -1128,6 +1149,10 @@ namespace dxvk {
        ctx->flushCommandList(&debugLabel, cSubmissionId);
      });
  
@@ -304,19 +319,27 @@ index af23403..e30f609 100644
      /**
       * \brief Locks submission queue
 diff --git a/src/dxvk/dxvk_queue.cpp b/src/dxvk/dxvk_queue.cpp
-index 221f444..efafec0 100644
+index 221f444..3889f1c 100644
 --- a/src/dxvk/dxvk_queue.cpp
 +++ b/src/dxvk/dxvk_queue.cpp
-@@ -59,6 +59,18 @@ namespace dxvk {
+@@ -51,7 +51,7 @@ namespace dxvk {
+     std::unique_lock<dxvk::mutex> lock(m_mutex);
+ 
+     m_finishCond.wait(lock, [this] {
+-      return m_submitQueue.size() + m_finishQueue.size() <= MaxNumQueuedCommandBuffers;
++      return m_submitQueue.size() + m_finishQueue.size() + m_callerActive <= MaxNumQueuedCommandBuffers;
+     });
+ 
+     DxvkSubmitEntry entry = { };
+@@ -59,6 +59,17 @@ namespace dxvk {
      entry.submit = std::move(submitInfo);
      entry.latency = std::move(latencyInfo);
  
 +    std::unique_lock queueLock(m_mutexQueue, std::defer_lock);
 +    if (entry.submit.callerSubmission && !entry.latency.tracker && !m_callback
-+     && m_submitQueue.empty() && m_lastError.load() == VK_SUCCESS && !m_stopped.load()
++     && !m_callerActive && m_submitQueue.empty() && m_lastError.load() == VK_SUCCESS && !m_stopped.load()
 +     && entry.submit.cmdList->canSubmitInline() && !m_externalQueueHeld.load() && queueLock.try_lock()) {
-+      // Keep the head visible to waitForIdle and to producers until retirement.
-+      m_submitQueue.emplace();
++      // Count the caller reservation until it is handed to the completion worker.
 +      m_callerActive = true;
 +      lock.unlock();
 +      processEntry(std::move(entry), std::move(queueLock));
@@ -326,7 +349,25 @@ index 221f444..efafec0 100644
      m_submitQueue.push(std::move(entry));
      m_appendCond.notify_all();
    }
-@@ -109,6 +121,7 @@ namespace dxvk {
+@@ -89,7 +100,7 @@ namespace dxvk {
+     std::unique_lock<dxvk::mutex> lock(m_mutex);
+ 
+     m_submitCond.wait(lock, [this] {
+-      return m_submitQueue.empty();
++      return !m_callerActive && m_submitQueue.empty();
+     });
+   }
+ 
+@@ -98,7 +109,7 @@ namespace dxvk {
+     std::unique_lock<dxvk::mutex> lock(m_mutex);
+ 
+     m_submitCond.wait(lock, [this] {
+-      return m_submitQueue.empty();
++      return !m_callerActive && m_submitQueue.empty();
+     });
+ 
+     m_finishCond.wait(lock, [this] {
+@@ -109,6 +120,7 @@ namespace dxvk {
  
    void DxvkSubmissionQueue::lockDeviceQueue() {
      m_mutexQueue.lock();
@@ -334,7 +375,7 @@ index 221f444..efafec0 100644
  
      if (m_callback)
        m_callback(true);
-@@ -119,6 +132,7 @@ namespace dxvk {
+@@ -119,6 +131,7 @@ namespace dxvk {
      if (m_callback)
        m_callback(false);
  
@@ -342,7 +383,7 @@ index 221f444..efafec0 100644
      m_mutexQueue.unlock();
    }
  
-@@ -126,8 +140,6 @@ namespace dxvk {
+@@ -126,8 +139,6 @@ namespace dxvk {
    void DxvkSubmissionQueue::submitCmdLists() {
      env::setThreadName("dxvk-submit");
  
@@ -351,7 +392,7 @@ index 221f444..efafec0 100644
  
      while (!m_stopped.load()) {
        DxvkSubmitEntry entry;
-@@ -135,7 +147,7 @@ namespace dxvk {
+@@ -135,7 +146,7 @@ namespace dxvk {
        { std::unique_lock<dxvk::mutex> lock(m_mutex);
  
          m_appendCond.wait(lock, [this] {
@@ -360,7 +401,7 @@ index 221f444..efafec0 100644
          });
  
          if (m_stopped.load())
-@@ -144,81 +156,92 @@ namespace dxvk {
+@@ -144,81 +155,93 @@ namespace dxvk {
          entry = std::move(m_submitQueue.front());
        }
  
@@ -513,11 +554,12 @@ index 221f444..efafec0 100644
 +      m_lastError = status;
 +      m_finishCond.notify_all();
 +    }
-+    m_submitQueue.pop();
 +    if (fromCaller) {
 +      m_callerActive = false;
 +      if (m_stopped.load() || !m_submitQueue.empty())
 +        m_appendCond.notify_all();
++    } else {
++      m_submitQueue.pop();
 +    }
 +    m_submitCond.notify_all();
 +  }
