@@ -271,7 +271,7 @@ index b194188..c8b2fab 100644
 +            !command_queue->stagger_yields_to_priority)
 +    {
 +        /* Graphics and non-graphics queues share this Vulkan queue, which
-+         * the Borealis single queue guarantees. Keep up to
++         * happens when the Borealis policy shares one queue. Keep up to
 +         * VKD3D_BOREALIS_STAGGER_DEPTH chunks from this logical queue in
 +         * flight instead of one, so that the GPU does not go idle while the
 +         * host waits and submits the next chunk. A queue that staggers to
@@ -392,15 +392,32 @@ index 3139d6d..ddcddbf 100644
              hr = E_OUTOFMEMORY;
              goto out_destroy_queues;
          }
-@@ -3005,7 +3007,7 @@ static HRESULT vkd3d_select_queues(const struct d3d12_device *device,
-     uint32_t count;
+@@ -3049,6 +3051,25 @@ static HRESULT vkd3d_select_queues(const struct d3d12_device *device,
  
-     memset(info, 0, sizeof(*info));
--    single_queue = VKD3D_CONFIG_FLAG_IS_SET(SINGLE_QUEUE);
-+    single_queue = VKD3D_CONFIG_FLAG_IS_SET(SINGLE_QUEUE) || d3d12_device_uses_borealis_queue_policy(device);
+     info->family_index[VKD3D_QUEUE_FAMILY_INTERNAL_COMPUTE] = info->family_index[VKD3D_QUEUE_FAMILY_COMPUTE];
  
-     VK_CALL(vkGetPhysicalDeviceQueueFamilyProperties(physical_device, &count, NULL));
-     if (!(queue_properties = vkd3d_calloc(count, sizeof(*queue_properties))))
++    /* Under the Borealis policy, the normal graphics, compute and copy paths
++     * share one Vulkan queue unless the driver exposes a compute queue family
++     * without graphics. Borealis exposes compute-only and transfer-only
++     * families backed by the same kernel queue implementation when the kernel
++     * runs independent GPU queues. Route D3D12 copy queues to the compute-only
++     * family rather than the transfer-only family so copy-queue timestamp
++     * queries and compute-assisted copies execute natively on the family
++     * without transfer-only fallback queues, while compute and copy work still
++     * run on the GPU alongside graphics work instead of between it. */
++    if (d3d12_device_uses_borealis_queue_policy(device))
++    {
++        if (info->family_index[VKD3D_QUEUE_FAMILY_COMPUTE] == info->family_index[VKD3D_QUEUE_FAMILY_GRAPHICS])
++            single_queue = true;
++        else if (!single_queue)
++            info->family_index[VKD3D_QUEUE_FAMILY_TRANSFER] = info->family_index[VKD3D_QUEUE_FAMILY_COMPUTE];
++        INFO("Borealis queue policy: %s.\n", single_queue ? "one shared queue" :
++                "separate graphics and compute/copy queues");
++    }
++
+     if (single_queue)
+     {
+         info->family_index[VKD3D_QUEUE_FAMILY_COMPUTE] = info->family_index[VKD3D_QUEUE_FAMILY_GRAPHICS];
 diff --git a/libs/vkd3d/device_workarounds.c b/libs/vkd3d/device_workarounds.c
 index bfe7a47..8d59b87 100644
 --- a/libs/vkd3d/device_workarounds.c
@@ -420,16 +437,17 @@ index bfe7a47..8d59b87 100644
      /* A performance workaround for NV.
       * The 16 byte offset is a lie, as that is only actually required when we
       * use vectorized load-stores. When we emit vectorized load-store ops,
-@@ -1181,6 +1189,19 @@ bool vkd3d_application_attempts_complex_multiview(void)
+@@ -1181,6 +1189,20 @@ bool vkd3d_application_attempts_complex_multiview(void)
  
  VKD3D_DEBUG_CONTROL_BEHAVIOR_FLAGS vkd3d_debug_control_get_behavior_flags(void);
  
 +bool d3d12_device_uses_borealis_queue_policy(const struct d3d12_device *device)
 +{
 +    /* Borealis reports this driver name on every Apple GPU it drives. No GPU
-+     * generation is excluded: every Apple GPU is a tiler, the single queue
-+     * only changes devices that expose more than one queue, and the layout
-+     * change only applies where the driver exposes unified image layouts.
++     * generation is excluded: every Apple GPU is a tiler, the shared queue
++     * only changes devices that expose several queues but no compute-only
++     * family, and the layout change only applies where the driver exposes
++     * unified image layouts.
 +     * The driver ID is not the key, since Borealis reports either
 +     * VK_DRIVER_ID_MESA_HONEYKRISP or its own ID depending on its
 +     * configuration. */
@@ -440,7 +458,7 @@ index bfe7a47..8d59b87 100644
  void d3d12_device_init_workarounds(struct d3d12_device *device)
  {
      uint32_t major, minor, patch;
-@@ -1224,6 +1245,16 @@ void d3d12_device_init_workarounds(struct d3d12_device *device)
+@@ -1224,6 +1246,16 @@ void d3d12_device_init_workarounds(struct d3d12_device *device)
              break;
      }
  
@@ -451,7 +469,7 @@ index bfe7a47..8d59b87 100644
 +         * since only the Honeykrisp ID enables them above. */
 +        device->workarounds.tiler_renderpass_barriers = true;
 +        device->workarounds.tiler_suspend_resume = false;
-+        INFO("Using the Borealis single queue, render-pass barriers and explicit image layouts.\n");
++        INFO("Using the Borealis queue policy, render-pass barriers and explicit image layouts.\n");
 +    }
 +
      /* For testing purposes, allow us to exercise all code paths on all GPUs. */
