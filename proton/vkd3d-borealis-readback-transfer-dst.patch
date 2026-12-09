@@ -1,0 +1,490 @@
+From f3ca3e1e740b68f9564125ee53e0b625e063978e Mon Sep 17 00:00:00 2001
+From: AxxzyWasTaken <axxzytte@gmail.com>
+Date: Wed, 9 Dec 2026 02:07:28 +0000
+Subject: [PATCH] vkd3d: add opt-in TRANSFER_DST-only READBACK heap mode
+ (readback_no_bda)
+
+D3D12_HEAP_TYPE_READBACK resources are restricted by specification to buffers
+locked in D3D12_RESOURCE_STATE_COPY_DEST (or COMMON) and are never read by
+GPU shaders or COPY_SOURCE. Previously, global buffers for READBACK allocations
+requested VK_BUFFER_USAGE_STORAGE_BUFFER_BIT and
+VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT and shared suballocator chunks with
+D3D12_HEAP_TYPE_CUSTOM write-back heaps, forcing Vulkan drivers to treat
+ResolveQueryData and transfer destinations in READBACK memory as potentially
+GPU-readable / memory-aliased.
+
+Add an opt-in VKD3D_CONFIG=readback_no_bda flag (off by default so out-of-spec
+titles that bind readback buffer VAs as root descriptors or vertex buffers are
+unaffected). When enabled, for private D3D12_HEAP_TYPE_READBACK buffer and heap
+allocations:
+- Create the backing global VkBuffer with VK_BUFFER_USAGE_TRANSFER_DST_BIT only
+  and segregate its suballocator chunks from GPU-readable CUSTOM write-back
+  chunks.
+- Assign unique, alignment-preserving synthetic GPU VAs above 48-bit hardware
+  VAs (VKD3D_SYNTHETIC_VA_BASE) stored in va_map small_entries so
+  GetGPUVirtualAddress(), WriteBufferImmediate(), and
+  EmitRaytracingAccelerationStructurePostbuildInfo() continue to resolve
+  buffer/offset pairs without requesting SHADER_DEVICE_ADDRESS_BIT.
+- Stage the two internal compute-fallback writes (binary occlusion query
+  resolve and emulated D24 depth-to-buffer copy) through device storage scratch
+  memory plus vkCmdCopyBuffer2 when targeting a synthetic-VA readback buffer.
+---
+ include/private/config_flag_decl.h |   1 +
+ include/private/config_flags.h     |   2 +-
+ libs/vkd3d/command.c               | 124 +++++++++++++++++++++++++++--
+ libs/vkd3d/memory.c                |  74 +++++++++++++++--
+ libs/vkd3d/va_map.c                |   7 +-
+ libs/vkd3d/vkd3d_private.h         |   6 ++
+ 6 files changed, 197 insertions(+), 17 deletions(-)
+
+diff --git a/include/private/config_flag_decl.h b/include/private/config_flag_decl.h
+index 4400ee84..2bf013ab 100644
+--- a/include/private/config_flag_decl.h
++++ b/include/private/config_flag_decl.h
+@@ -78,3 +78,4 @@ VKD3D_DECL_CONFIG("legacy_structurizer", LEGACY_STRUCTURIZER)
+ VKD3D_DECL_CONFIG("no_default_heap_robustness", NO_DEFAULT_HEAP_ROBUSTNESS)
+ VKD3D_DECL_CONFIG("clear_table_offsets_on_rebind", CLEAR_TABLE_OFFSETS_ON_REBIND)
+ VKD3D_DECL_CONFIG("skip_wbi_markers", SKIP_WBI_MARKERS)
++VKD3D_DECL_CONFIG("readback_no_bda", READBACK_NO_BDA)
+diff --git a/include/private/config_flags.h b/include/private/config_flags.h
+index d1fa7821..bd72b3cf 100644
+--- a/include/private/config_flags.h
++++ b/include/private/config_flags.h
+@@ -31,7 +31,7 @@ struct vkd3d_config_flags_bitfield
+ 	 * we may end up with stray uninitialized bits which can subtly break bitwise operations later.
+ 	 * Adding more configs will cause the static assert below to fail,
+ 	 * which indicates the need to subtract a reserved bit. */
+-	uint32_t reserved0 : 18;
++	uint32_t reserved0 : 17;
+ };
+ 
+ STATIC_ASSERT(sizeof(struct vkd3d_config_flags_bitfield) == 12);
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index 9438bd72..28556da4 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -11145,14 +11145,33 @@ static void d3d12_command_list_copy_image_to_buffer_compute(struct d3d12_command
+     struct vkd3d_copy_image_to_buffer_args compute_args;
+     struct vkd3d_copy_image_info copy_pipeline_info;
+     struct vkd3d_texture_view_desc src_view_desc;
++    struct vkd3d_scratch_allocation scratch;
+     VkWriteDescriptorSet vk_descriptor_write;
+     VkDescriptorImageInfo vk_src_image_info;
+     struct vkd3d_view *src_view = NULL;
++    VkDeviceSize tight_row_pitch, scratch_size;
+     VkDependencyInfo dep_info;
+     VkMemoryBarrier2 barrier;
+     uint32_t view_index;
++    bool use_scratch;
+     bool use_heap;
+ 
++    tight_row_pitch = (VkDeviceSize)info->copy.buffer_image.imageExtent.width * sizeof(uint32_t);
++    scratch_size = tight_row_pitch * info->copy.buffer_image.imageExtent.height;
++    use_scratch = !!(dst_resource->mem.flags & VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS);
++
++    if (use_scratch)
++    {
++        if (!scratch_size)
++            return;
++        if (!d3d12_command_allocator_allocate_scratch_memory(list->allocator,
++                VKD3D_SCRATCH_POOL_KIND_DEVICE_STORAGE, scratch_size, 16, ~0u, &scratch))
++        {
++            ERR("Failed to allocate scratch memory.\n");
++            return;
++        }
++    }
++
+     d3d12_command_list_invalidate_current_pipeline(list, true);
+     d3d12_command_list_update_global_descriptor_buffer_meta(list);
+ 
+@@ -11231,12 +11250,12 @@ static void d3d12_command_list_copy_image_to_buffer_compute(struct d3d12_command
+     }
+ 
+     memset(&compute_args, 0, sizeof(compute_args));
+-    compute_args.dst_va = dst_resource->res.va + info->dst.PlacedFootprint.Offset;
++    compute_args.dst_va = use_scratch ? scratch.va : dst_resource->res.va + info->dst.PlacedFootprint.Offset;
+     compute_args.offset.x = info->copy.buffer_image.imageOffset.x;
+     compute_args.offset.y = info->copy.buffer_image.imageOffset.y;
+     compute_args.extent.width = info->copy.buffer_image.imageExtent.width;
+     compute_args.extent.height = info->copy.buffer_image.imageExtent.height;
+-    compute_args.row_pitch = info->dst.PlacedFootprint.Footprint.RowPitch;
++    compute_args.row_pitch = use_scratch ? (uint32_t)tight_row_pitch : info->dst.PlacedFootprint.Footprint.RowPitch;
+ 
+     d3d12_command_list_meta_push_data(list, list->cmd.vk_command_buffer,
+             copy_pipeline_info.vk_pipeline_layout,
+@@ -11251,7 +11270,7 @@ static void d3d12_command_list_copy_image_to_buffer_compute(struct d3d12_command
+     barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+     barrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+     barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+-    barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++    barrier.dstAccessMask = use_scratch ? VK_ACCESS_2_TRANSFER_READ_BIT : VK_ACCESS_2_TRANSFER_WRITE_BIT;
+ 
+     memset(&dep_info, 0, sizeof(dep_info));
+     dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+@@ -11260,6 +11279,64 @@ static void d3d12_command_list_copy_image_to_buffer_compute(struct d3d12_command
+ 
+     VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+ 
++    if (use_scratch)
++    {
++        VkDeviceSize dst_base = dst_resource->mem.offset + info->dst.PlacedFootprint.Offset;
++        VkDeviceSize row_pitch = info->dst.PlacedFootprint.Footprint.RowPitch;
++        uint32_t height = info->copy.buffer_image.imageExtent.height;
++        VkBufferCopy2 stack_regions[64];
++        VkBufferCopy2 *regions = stack_regions;
++        VkCopyBufferInfo2 copy_info;
++        uint32_t region_count;
++
++        if (row_pitch == tight_row_pitch || height <= 1)
++        {
++            region_count = 1;
++            regions[0].sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2;
++            regions[0].pNext = NULL;
++            regions[0].srcOffset = scratch.offset;
++            regions[0].dstOffset = dst_base;
++            regions[0].size = scratch_size;
++        }
++        else
++        {
++            uint32_t y;
++
++            region_count = height;
++            if (region_count > ARRAY_SIZE(stack_regions))
++            {
++                if (!(regions = vkd3d_malloc(region_count * sizeof(*regions))))
++                {
++                    ERR("Failed to allocate buffer copy regions.\n");
++                    goto cleanup_compute;
++                }
++            }
++
++            for (y = 0; y < height; y++)
++            {
++                regions[y].sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2;
++                regions[y].pNext = NULL;
++                regions[y].srcOffset = scratch.offset + y * tight_row_pitch;
++                regions[y].dstOffset = dst_base + y * row_pitch;
++                regions[y].size = tight_row_pitch;
++            }
++        }
++
++        copy_info.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2;
++        copy_info.pNext = NULL;
++        copy_info.srcBuffer = scratch.buffer;
++        copy_info.dstBuffer = dst_resource->res.vk_buffer;
++        copy_info.regionCount = region_count;
++        copy_info.pRegions = regions;
++
++        d3d12_command_list_mark_copy_buffer_write(list, copy_info.dstBuffer, dst_base,
++                (height - 1) * row_pitch + tight_row_pitch, false);
++        VK_CALL(vkCmdCopyBuffer2(list->cmd.vk_command_buffer, &copy_info));
++
++        if (regions != stack_regions)
++            vkd3d_free(regions);
++    }
++
+ cleanup_compute:
+     if (src_view)
+         vkd3d_view_decref(src_view, list->device);
+@@ -17872,7 +17949,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_DiscardResource(d3d12_command_l
+ }
+ 
+ static void d3d12_command_list_resolve_binary_occlusion_queries(struct d3d12_command_list *list,
+-        VkDeviceAddress src_va, VkDeviceAddress dst_va, uint32_t count);
++        VkDeviceAddress src_va, VkDeviceAddress dst_va, uint32_t count, VkAccessFlags2 dst_copy_access);
+ 
+ static uint32_t vkd3d_query_lookup_entry_hash(const void *key)
+ {
+@@ -17994,11 +18071,44 @@ static void d3d12_command_list_execute_query_resolve(struct d3d12_command_list *
+                 !!(entry->dst_buffer->flags & VKD3D_RESOURCE_RESERVED));
+         VK_CALL(vkCmdCopyBuffer2(list->cmd.vk_command_buffer, &copy_info));
+     }
++    else if (entry->dst_buffer->mem.flags & VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS)
++    {
++        struct vkd3d_scratch_allocation scratch;
++        VkDeviceSize copy_size = entry->query_count * sizeof(uint64_t);
++
++        if (!d3d12_command_allocator_allocate_scratch_memory(list->allocator,
++                VKD3D_SCRATCH_POOL_KIND_DEVICE_STORAGE, copy_size, sizeof(uint64_t), ~0u, &scratch))
++        {
++            d3d12_command_list_mark_as_invalid(list, "Failed to allocate scratch memory for binary occlusion query resolve.\n");
++            return;
++        }
++
++        d3d12_command_list_resolve_binary_occlusion_queries(list,
++                entry->query_heap->va + entry->query_index * sizeof(uint64_t),
++                scratch.va, entry->query_count, VK_ACCESS_2_TRANSFER_READ_BIT);
++
++        copy_region.sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2;
++        copy_region.pNext = NULL;
++        copy_region.srcOffset = scratch.offset;
++        copy_region.dstOffset = entry->dst_buffer->mem.offset + entry->dst_offset;
++        copy_region.size = copy_size;
++
++        copy_info.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2;
++        copy_info.pNext = NULL;
++        copy_info.srcBuffer = scratch.buffer;
++        copy_info.dstBuffer = entry->dst_buffer->res.vk_buffer;
++        copy_info.regionCount = 1;
++        copy_info.pRegions = &copy_region;
++
++        d3d12_command_list_mark_copy_buffer_write(list, copy_info.dstBuffer, copy_region.dstOffset, copy_region.size, false);
++        VK_CALL(vkCmdCopyBuffer2(list->cmd.vk_command_buffer, &copy_info));
++    }
+     else
+     {
+         d3d12_command_list_resolve_binary_occlusion_queries(list,
+                 entry->query_heap->va + entry->query_index * sizeof(uint64_t),
+-                entry->dst_buffer->res.va + entry->dst_offset, entry->query_count);
++                entry->dst_buffer->res.va + entry->dst_offset, entry->query_count,
++                VK_ACCESS_2_TRANSFER_WRITE_BIT);
+     }
+ }
+ 
+@@ -18148,7 +18258,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_EndQuery(d3d12_command_list_ifa
+ }
+ 
+ static void d3d12_command_list_resolve_binary_occlusion_queries(struct d3d12_command_list *list,
+-        VkDeviceAddress src_va, VkDeviceAddress dst_va, uint32_t count)
++        VkDeviceAddress src_va, VkDeviceAddress dst_va, uint32_t count, VkAccessFlags2 dst_copy_access)
+ {
+     const struct vkd3d_query_ops *query_ops = &list->device->meta_ops.query;
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+@@ -18197,7 +18307,7 @@ static void d3d12_command_list_resolve_binary_occlusion_queries(struct d3d12_com
+     vk_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+     vk_barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+     vk_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+-    vk_barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++    vk_barrier.dstAccessMask = dst_copy_access;
+ 
+     VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+ }
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+index 1e016ce5..e07239e4 100644
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -1269,6 +1269,36 @@ static HRESULT vkd3d_allocation_assign_gpu_address(struct vkd3d_memory_allocatio
+     return S_OK;
+ }
+ 
++static void vkd3d_allocation_assign_synthetic_gpu_address(struct vkd3d_memory_allocation *allocation,
++        struct vkd3d_memory_allocator *allocator, VkDeviceSize requested_alignment)
++{
++    VkDeviceSize alignment = max(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, requested_alignment);
++    VkDeviceSize span;
++    uint64_t cur, aligned, next, prev;
++
++    if (!alignment || (alignment & (alignment - 1)))
++        alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
++
++    span = align64(max(allocation->resource.size, alignment), alignment);
++
++    cur = vkd3d_atomic_uint64_load_explicit(&allocator->next_synthetic_va, vkd3d_memory_order_relaxed);
++    for (;;)
++    {
++        aligned = align64(cur, alignment);
++        next = aligned + span;
++        prev = vkd3d_atomic_uint64_compare_exchange(&allocator->next_synthetic_va,
++                cur, next, vkd3d_memory_order_relaxed, vkd3d_memory_order_relaxed);
++        if (prev == cur)
++            break;
++        cur = prev;
++    }
++
++    allocation->resource.va = aligned;
++
++    if (!(allocation->flags & VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH))
++        vkd3d_va_map_insert(&allocator->va_map, &allocation->resource);
++}
++
+ static void *vkd3d_allocate_write_watch_pointer(const D3D12_HEAP_PROPERTIES *properties, VkDeviceSize size)
+ {
+ #ifdef _WIN32
+@@ -1350,7 +1380,8 @@ static void vkd3d_memory_allocation_free(const struct vkd3d_memory_allocation *a
+     if (allocation->flags & VKD3D_ALLOCATION_FLAG_ALLOW_WRITE_WATCH)
+         vkd3d_free_write_watch_pointer(allocation->cpu_address);
+ 
+-    if ((allocation->flags & VKD3D_ALLOCATION_FLAG_GPU_ADDRESS) && allocation->resource.va &&
++    if ((allocation->flags & (VKD3D_ALLOCATION_FLAG_GPU_ADDRESS | VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS)) &&
++            allocation->resource.va &&
+             !(allocation->flags & VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH))
+     {
+         vkd3d_va_map_remove(&allocator->va_map, &allocation->resource);
+@@ -1699,6 +1730,12 @@ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allo
+                      required_alignment, allocation->resource.va + allocation->realignment_offset);
+             }
+         }
++        else if (allocation->flags & VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS)
++        {
++            assert(allocation->flags & VKD3D_ALLOCATION_FLAG_GLOBAL_BUFFER);
++            vkd3d_allocation_assign_synthetic_gpu_address(allocation, allocator,
++                    info->memory_requirements.alignment);
++        }
+     }
+ 
+     allocation->resource.cookie = vkd3d_allocate_cookie();
+@@ -1974,6 +2011,7 @@ HRESULT vkd3d_memory_allocator_init(struct vkd3d_memory_allocator *allocator, st
+         return hresult_from_errno(rc);
+ 
+     vkd3d_va_map_init(&allocator->va_map);
++    allocator->next_synthetic_va = VKD3D_SYNTHETIC_VA_BASE;
+     return S_OK;
+ }
+ 
+@@ -1997,6 +2035,7 @@ static HRESULT vkd3d_memory_allocator_try_add_chunk(struct vkd3d_memory_allocato
+         const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags, uint32_t type_mask,
+         VkMemoryPropertyFlags optional_properties,
+         VkBufferUsageFlags2KHR explicit_global_buffer_usage,
++        bool synthetic_gpu_address,
+         VkDeviceSize minimum_size,
+         struct vkd3d_memory_chunk **chunk)
+ {
+@@ -2027,6 +2066,8 @@ static HRESULT vkd3d_memory_allocator_try_add_chunk(struct vkd3d_memory_allocato
+          * on whether or not this is a buffer heap or not. */
+         alloc_info.flags |= VKD3D_ALLOCATION_FLAG_GLOBAL_BUFFER;
+         alloc_info.explicit_global_buffer_usage = explicit_global_buffer_usage;
++        if (synthetic_gpu_address)
++            alloc_info.flags |= VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS;
+     }
+ 
+     /* Should normally request aligned GPU address for chunks, but it creates
+@@ -2052,6 +2093,7 @@ static HRESULT vkd3d_memory_allocator_try_suballocate_memory(struct vkd3d_memory
+         VkMemoryPropertyFlags optional_properties,
+         const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags,
+         VkBufferUsageFlags2KHR explicit_global_buffer_usage,
++        bool synthetic_gpu_address,
+         struct vkd3d_memory_allocation *allocation)
+ {
+     const D3D12_HEAP_FLAGS heap_flag_mask = ~(D3D12_HEAP_FLAG_CREATE_NOT_ZEROED |
+@@ -2075,9 +2117,10 @@ static HRESULT vkd3d_memory_allocator_try_suballocate_memory(struct vkd3d_memory
+         /* Match heap type so that we know we get the appropriate memory property flags.
+          * These types are normalized, so that different CUSTOM heaps will be considered to be different heap types.
+          * Beyond that, there's just a distinction which explicit global buffer usage we have.
+-         * In practice, we're toggling between BUFFER heaps and non-BUFFER heaps here. */
++         * In practice, we're toggling between BUFFER heaps, TRANSFER_DST-only READBACK heaps, and non-BUFFER heaps here. */
+         if (chunk->allocation.heap_type != normalized_heap_type ||
+-                chunk->allocation.explicit_global_buffer_usage != explicit_global_buffer_usage)
++                chunk->allocation.explicit_global_buffer_usage != explicit_global_buffer_usage ||
++                !!(chunk->allocation.flags & VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS) != synthetic_gpu_address)
+             continue;
+ 
+         /* Filter out unsupported memory types */
+@@ -2092,7 +2135,7 @@ static HRESULT vkd3d_memory_allocator_try_suballocate_memory(struct vkd3d_memory
+      * before the caller falls back to potentially slower memory */
+     if (FAILED(hr = vkd3d_memory_allocator_try_add_chunk(allocator, device, heap_properties,
+             heap_flags, type_mask, optional_properties,
+-            explicit_global_buffer_usage, memory_requirements->size, &chunk)))
++            explicit_global_buffer_usage, synthetic_gpu_address, memory_requirements->size, &chunk)))
+         return hr;
+ 
+     return vkd3d_memory_chunk_allocate_range(chunk, memory_requirements, allocation);
+@@ -2158,7 +2201,8 @@ static HRESULT vkd3d_suballocate_memory(struct d3d12_device *device, struct vkd3
+ 
+     hr = vkd3d_memory_allocator_try_suballocate_memory(allocator, device,
+             &memory_requirements, preferred_mask, 0, &info->heap_properties,
+-            info->heap_flags, info->explicit_global_buffer_usage, allocation);
++            info->heap_flags, info->explicit_global_buffer_usage,
++            !!(info->flags & VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS), allocation);
+ 
+     if (FAILED(hr) && (required_mask & ~optional_mask))
+     {
+@@ -2166,7 +2210,7 @@ static HRESULT vkd3d_suballocate_memory(struct d3d12_device *device, struct vkd3
+                 &memory_requirements, required_mask & ~optional_mask,
+                 optional_flags,
+                 &info->heap_properties, info->heap_flags, info->explicit_global_buffer_usage,
+-                allocation);
++                !!(info->flags & VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS), allocation);
+     }
+ 
+     pthread_mutex_unlock(&allocator->mutex);
+@@ -2384,6 +2428,24 @@ HRESULT vkd3d_allocate_heap_memory(struct d3d12_device *device, struct vkd3d_mem
+         alloc_info.explicit_global_buffer_usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+     }
+ 
++    /* D3D12_HEAP_TYPE_READBACK resources are restricted to buffers locked to COPY_DEST
++     * state and are never read by GPU shaders or COPY_SOURCE. When opted in via
++     * VKD3D_CONFIG=readback_no_bda, keeping their global buffer TRANSFER_DST-only on
++     * dedicated READBACK chunks lets drivers prove query copies and transfers into
++     * readback memory cannot alias GPU-readable storage, while a synthetic VA keeps
++     * GetGPUVirtualAddress(), WriteBufferImmediate(), and RTAS postbuild info va_map
++     * lookups working. */
++    if (VKD3D_CONFIG_FLAG_IS_SET(READBACK_NO_BDA) &&
++            info->heap_desc.Properties.Type == D3D12_HEAP_TYPE_READBACK &&
++            !(info->heap_desc.Flags & (D3D12_HEAP_FLAG_DENY_BUFFERS | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER)) &&
++            !info->host_ptr &&
++            (alloc_info.flags & VKD3D_ALLOCATION_FLAG_GLOBAL_BUFFER) &&
++            !alloc_info.explicit_global_buffer_usage)
++    {
++        alloc_info.explicit_global_buffer_usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++        alloc_info.flags |= VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS;
++    }
++
+     if (is_cpu_accessible_system_memory_heap(&info->heap_desc.Properties))
+     {
+         if (info->heap_desc.Flags & D3D12_HEAP_FLAG_DENY_BUFFERS)
+diff --git a/libs/vkd3d/va_map.c b/libs/vkd3d/va_map.c
+index 0edd6e76..3c459a94 100644
+--- a/libs/vkd3d/va_map.c
++++ b/libs/vkd3d/va_map.c
+@@ -129,7 +129,7 @@ void vkd3d_va_map_insert(struct vkd3d_va_map *va_map, struct vkd3d_unique_resour
+     struct vkd3d_va_block *block;
+     size_t index;
+ 
+-    if (resource->size >= VKD3D_VA_BLOCK_SIZE)
++    if (resource->size >= VKD3D_VA_BLOCK_SIZE && resource->va < VKD3D_SYNTHETIC_VA_BASE)
+     {
+         min_va = resource->va;
+         max_va = resource->va + resource->size;
+@@ -179,7 +179,7 @@ void vkd3d_va_map_remove(struct vkd3d_va_map *va_map, const struct vkd3d_unique_
+     struct vkd3d_va_block *block;
+     size_t index;
+ 
+-    if (resource->size >= VKD3D_VA_BLOCK_SIZE)
++    if (resource->size >= VKD3D_VA_BLOCK_SIZE && resource->va < VKD3D_SYNTHETIC_VA_BASE)
+     {
+         min_va = resource->va;
+         max_va = resource->va + resource->size;
+@@ -221,7 +221,8 @@ void vkd3d_va_map_remove(struct vkd3d_va_map *va_map, const struct vkd3d_unique_
+ 
+ static struct vkd3d_unique_resource *vkd3d_va_map_deref_mutable(struct vkd3d_va_map *va_map, VkDeviceAddress va)
+ {
+-    struct vkd3d_va_block *block = vkd3d_va_map_find_block(va_map, va);
++    struct vkd3d_va_block *block = va < VKD3D_SYNTHETIC_VA_BASE
++            ? vkd3d_va_map_find_block(va_map, va) : NULL;
+     struct vkd3d_unique_resource *resource = NULL;
+ 
+     if (block)
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index eac54757..50b87088 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -340,6 +340,10 @@ struct vkd3d_fence_worker
+ #define VKD3D_VA_NEXT_COUNT (1ull << VKD3D_VA_NEXT_BITS)
+ #define VKD3D_VA_NEXT_MASK (VKD3D_VA_NEXT_COUNT - 1)
+ 
++/* Synthetic address range above 48-bit hardware GPU VAs for TRANSFER_DST-only
++ * READBACK allocations that do not request VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT. */
++#define VKD3D_SYNTHETIC_VA_BASE (1ull << 48)
++
+ void vkd3d_add_wait_to_all_queues(struct d3d12_device *device,
+         VkSemaphore vk_semaphore, uint64_t value);
+ HRESULT vkd3d_create_timeline_semaphore(struct d3d12_device *device,
+@@ -804,6 +808,7 @@ enum vkd3d_allocation_flag
+     VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH  = (1u << 6),
+     VKD3D_ALLOCATION_FLAG_ALLOW_IMAGE_SUBALLOCATION  = (1u << 7),
+     VKD3D_ALLOCATION_FLAG_REQUIRE_ALIGNED_GPU_ADDRESS = (1u << 8),
++    VKD3D_ALLOCATION_FLAG_SYNTHETIC_GPU_ADDRESS = (1u << 9),
+ };
+ 
+ #define VKD3D_MEMORY_CHUNK_SIZE (VKD3D_VA_BLOCK_SIZE * 8)
+@@ -1005,6 +1010,7 @@ struct vkd3d_memory_allocator
+     size_t chunks_count;
+ 
+     struct vkd3d_va_map va_map;
++    UINT64 next_synthetic_va;
+ 
+     /* For workaround purposes. Hold onto sparse resources in a ring buffer so that
+      * their VAs remain valid longer than they should. */
+-- 
+2.47.3
+
