@@ -1,0 +1,106 @@
+From: AxxzyWasTaken <axxzytte@gmail.com>
+Subject: [PATCH] ntdll: Align futex_queues to 128 bytes and add lock-free empty check
+
+License: LGPL-2.1-or-later, matching dlls/ntdll/sync.c.
+That file carries Copyright 1996, 1997, 1998 Marcus Meissner,
+Copyright 1997, 1998, 1999 Alexandre Julliard,
+Copyright 1999, 2000 Juergen Schmied, and Copyright 2003 Eric Pouech.
+
+Align struct futex_queue to 128 bytes on ARM64/ARM64EC to eliminate
+cache-line false sharing across hash buckets, and track queued waiters
+with a waiters counter guarded by queue->lock. Publish waiters with a
+seq_cst barrier before compare_addr() in RtlWaitOnAddress() so
+RtlWakeAddressSingle() and RtlWakeAddressAll() can skip acquiring
+queue->lock when a bucket has no waiters.
+
+Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
+---
+ dlls/ntdll/sync.c | 28 +++++++++++++++++++++++++++-
+ 1 file changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+index 24d02552..09690ba5 100644
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -833,7 +833,16 @@ struct futex_queue
+ {
+     struct list queue;
+     LONG lock;
+-};
++    LONG waiters;
++}
++#if defined(__aarch64__) || defined(__arm64ec__)
++__attribute__((aligned(128)))
++#endif
++;
++
++#if defined(__aarch64__) || defined(__arm64ec__)
++C_ASSERT( sizeof(struct futex_queue) == 128 );
++#endif
+ 
+ static struct futex_queue futex_queues[256];
+ 
+@@ -893,10 +902,16 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
+ 
+     spin_lock( &queue->lock );
+ 
++    /* Publish waiters before reading *addr so lock-free empty checks in
++     * RtlWakeAddressSingle/All cannot miss a waiter that observes the old value. */
++    __atomic_store_n( &queue->waiters, queue->waiters + 1, __ATOMIC_RELAXED );
++    __atomic_thread_fence( __ATOMIC_SEQ_CST );
++
+     /* Do the comparison inside of the spinlock, to reduce spurious wakeups. */
+ 
+     if (!compare_addr( addr, cmp, size ))
+     {
++        __atomic_store_n( &queue->waiters, queue->waiters - 1, __ATOMIC_RELAXED );
+         spin_unlock( &queue->lock );
+         return STATUS_SUCCESS;
+     }
+@@ -914,7 +929,10 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
+     {
+         spin_lock( &queue->lock );
+         if ((queued = !!entry.addr))
++        {
+             list_remove( &entry.entry );
++            __atomic_store_n( &queue->waiters, queue->waiters - 1, __ATOMIC_RELAXED );
++        }
+         spin_unlock( &queue->lock );
+     }
+ 
+@@ -943,6 +961,9 @@ void WINAPI RtlWakeAddressAll( const void *addr )
+ 
+     if (!addr) return;
+ 
++    __atomic_thread_fence( __ATOMIC_SEQ_CST );
++    if (!__atomic_load_n( &queue->waiters, __ATOMIC_RELAXED )) return;
++
+     spin_lock( &queue->lock );
+ 
+     if (!queue->queue.next)
+@@ -954,6 +975,7 @@ void WINAPI RtlWakeAddressAll( const void *addr )
+         {
+             tid = entry->tid;
+             list_remove( &entry->entry );
++            __atomic_store_n( &queue->waiters, queue->waiters - 1, __ATOMIC_RELAXED );
+             WritePointerRelease( (void * volatile *)&entry->addr, NULL );
+             if (count == ARRAY_SIZE(tids))
+             {
+@@ -984,6 +1006,9 @@ void WINAPI RtlWakeAddressSingle( const void *addr )
+ 
+     if (!addr) return;
+ 
++    __atomic_thread_fence( __ATOMIC_SEQ_CST );
++    if (!__atomic_load_n( &queue->waiters, __ATOMIC_RELAXED )) return;
++
+     spin_lock( &queue->lock );
+ 
+     if (!queue->queue.next)
+@@ -1001,6 +1026,7 @@ void WINAPI RtlWakeAddressSingle( const void *addr )
+              * RtlWakeAddressSingle() will not also wake it—two simultaneous
+              * calls must wake at least two waiters if they exist. */
+             list_remove( &entry->entry );
++            __atomic_store_n( &queue->waiters, queue->waiters - 1, __ATOMIC_RELAXED );
+             WritePointerRelease( (void * volatile *)&entry->addr, NULL );
+             break;
+         }

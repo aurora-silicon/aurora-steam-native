@@ -1,0 +1,351 @@
+From: AxxzyWasTaken <axxzytte@gmail.com>
+Subject: [PATCH] ntdll: Add adaptive history-gated spin to NtWaitForAlertByThreadId
+
+License: LGPL-2.1-or-later, matching dlls/ntdll/unix/sync.c.
+That file carries Copyright 1996, 1997, 1998 Marcus Meissner,
+Copyright 1997, 1999 Alexandre Julliard, Copyright 1999, 2000 Juergen Schmied,
+and Copyright 2003 Eric Pouech.
+
+Applies after wine-arm64-alert-futex.patch.
+
+Use the unused bytes inside the 128-byte AArch64 tid_alert_entry to track
+per-thread recent wait durations and spin on short ping-pong wakes before
+entering futex_wait, avoiding kernel FUTEX_WAKE and reschedule IPIs while
+futex stays in state 0.
+
+Spinning uses acquire loads and isb pauses bounded by the EL0 architectural
+counter (cntvctss_el0 when HWCAP2_ECV is set, else isb + cntvct_el0),
+configured by WINE_ALERT_SPIN_US (default 50 us, clamped to 250 us, 0
+disables). Long waits (>= 500 us) and timeouts immediately disarm spinning,
+and consecutive spin misses back off into cooldown to avoid oversubscription
+convoys.
+
+Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
+---
+ dlls/ntdll/unix/sync.c | 265 +++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 259 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index e16c5f28..6f393d9a 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -39,6 +39,9 @@
+ #ifdef HAVE_SYS_SYSCALL_H
+ #include <sys/syscall.h>
+ #endif
++#if defined(__linux__) && defined(__aarch64__)
++#include <sys/auxv.h>
++#endif
+ #include <sys/time.h>
+ #include <poll.h>
+ #include <unistd.h>
+@@ -3661,7 +3664,14 @@ NTSTATUS WINAPI NtQueryInformationAtom( RTL_ATOM atom, ATOM_INFORMATION_CLASS cl
+ union tid_alert_entry
+ {
+ #ifdef USE_FUTEX
+-    LONG futex;
++    struct
++    {
++        LONG futex;                /* 0 = idle/spinning, 1 = alerted, 2 = kernel wait */
++        ULONG spin_ticks;          /* current adaptive spin budget (arch counter ticks) */
++        ULONG ewma_ticks;          /* EWMA of recent short wait duration */
++        unsigned char miss_streak; /* consecutive spin misses (oversubscription backoff) */
++        unsigned char cooldown;    /* skips re-arming after repeated spin misses */
++    } f;
+ #elif defined(HAVE_KQUEUE)
+     int kq;
+ #else
+@@ -3676,6 +3686,106 @@ union tid_alert_entry
+ C_ASSERT( sizeof(union tid_alert_entry) == 128 );
+ #endif
+ 
++#if defined(USE_FUTEX) && defined(__aarch64__) && defined(__linux__)
++#ifndef HWCAP2_ECV
++#define HWCAP2_ECV (1UL << 19)
++#endif
++
++static LONG alert_spin_init_state;
++static BOOL alert_spin_use_ecv;
++static ULONGLONG alert_spin_cntfrq;
++static ULONG alert_spin_min_ticks;
++static ULONG alert_spin_max_ticks;
++static ULONG alert_spin_short_wake_ticks;
++
++static inline ULONGLONG alert_spin_read_cntfrq( void )
++{
++    ULONGLONG freq;
++    __asm__ volatile( "mrs %0, cntfrq_el0" : "=r"(freq) );
++    return freq;
++}
++
++static inline ULONGLONG alert_spin_read_cnt( void )
++{
++    ULONGLONG cnt;
++    if (__builtin_expect( alert_spin_use_ecv, 1 ))
++        __asm__ volatile( "mrs %0, s3_3_c14_c0_6" : "=r"(cnt) );
++    else
++        __asm__ volatile( "isb\n\tmrs %0, cntvct_el0" : "=r"(cnt) );
++    return cnt;
++}
++
++static void __attribute__((noinline, cold)) alert_spin_init_slow( void )
++{
++    LONG expected = 0;
++
++    if (!__atomic_compare_exchange_n( &alert_spin_init_state, &expected, 1, FALSE,
++                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
++    {
++        while (__atomic_load_n( &alert_spin_init_state, __ATOMIC_ACQUIRE ) == 1)
++            __asm__ volatile( "isb" );
++        return;
++    }
++
++    {
++        const char *env = getenv( "WINE_ALERT_SPIN_US" );
++        unsigned long spin_us = 50;
++        long ncpus = sysconf( _SC_NPROCESSORS_ONLN );
++        ULONGLONG freq = alert_spin_read_cntfrq();
++
++        if (env && *env)
++        {
++            char *endp = NULL;
++            unsigned long val;
++            if (env[0] < '0' || env[0] > '9') spin_us = 0;
++            else
++            {
++                val = strtoul( env, &endp, 10 );
++                if (endp == env || *endp != '\0') spin_us = 0;
++                else spin_us = val;
++            }
++        }
++        if (spin_us > 250) spin_us = 250;
++
++        alert_spin_cntfrq = freq;
++        alert_spin_use_ecv = !!(getauxval( AT_HWCAP2 ) & HWCAP2_ECV);
++
++        if (spin_us > 0 && freq > 0 && ncpus > 2 && !alert_simulate_sched_quantum)
++        {
++            ULONGLONG max_t = (freq * spin_us) / 1000000ULL;
++            ULONGLONG min_t = (freq * 15ULL) / 1000000ULL;
++            ULONGLONG short_t = (freq * 500ULL) / 1000000ULL;
++
++            if (!max_t) max_t = 1;
++            if (!min_t) min_t = 1;
++            if (min_t > max_t) min_t = max_t;
++            if (!short_t) short_t = max_t;
++
++            alert_spin_min_ticks = (ULONG)min_t;
++            alert_spin_max_ticks = (ULONG)max_t;
++            alert_spin_short_wake_ticks = (ULONG)short_t;
++        }
++        else
++        {
++            alert_spin_min_ticks = 0;
++            alert_spin_max_ticks = 0;
++            alert_spin_short_wake_ticks = 0;
++        }
++    }
++
++    __atomic_store_n( &alert_spin_init_state, 2, __ATOMIC_RELEASE );
++}
++
++static inline ULONG alert_spin_get_max_ticks( void )
++{
++    if (__builtin_expect( __atomic_load_n( &alert_spin_init_state, __ATOMIC_ACQUIRE ) != 2, 0 ))
++        alert_spin_init_slow();
++    if (__builtin_expect( alert_simulate_sched_quantum, 0 ))
++        return 0;
++    return alert_spin_max_ticks;
++}
++#endif
++
+ #define TID_ALERT_BLOCK_SIZE (65536 / sizeof(union tid_alert_entry))
+ static union tid_alert_entry *tid_alert_blocks[4096];
+ 
+@@ -3796,8 +3906,8 @@ NTSTATUS WINAPI NtAlertThreadByThreadId( HANDLE tid )
+ 
+ #ifdef USE_FUTEX
+     {
+-        LONG *futex = &entry->futex;
+-        /* 3-state futex: 0 = idle, 1 = alerted, 2 = waiting in kernel */
++        LONG *futex = &entry->f.futex;
++        /* 3-state futex: 0 = idle/spinning, 1 = alerted, 2 = waiting in kernel */
+         if (__atomic_exchange_n( futex, 1, __ATOMIC_SEQ_CST ) == 2)
+             futex_wake_one( futex );
+         return STATUS_SUCCESS;
+@@ -3860,9 +3970,16 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
+ 
+ #ifdef USE_FUTEX
+     {
+-        LONG *futex = &entry->futex;
+-        ULONGLONG end;
++        LONG *futex = &entry->f.futex;
++        LONG expected;
++        ULONGLONG end = 0;
+         int ret;
++#if defined(__aarch64__) && defined(__linux__)
++        ULONG max_ticks = alert_spin_get_max_ticks();
++        ULONGLONG enter_ts = 0;
++        BOOL have_enter_ts = FALSE;
++        BOOL spun = FALSE;
++#endif
+ 
+         if (timeout)
+         {
+@@ -3872,9 +3989,87 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
+                 end = get_absolute_timeout( timeout );
+         }
+ 
++        /* Fast path: already alerted (0 spins, do not perturb history) */
++        expected = 1;
++        if (__atomic_compare_exchange_n( futex, &expected, 0, FALSE,
++                                         __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
++            return STATUS_ALERTED;
++
++        if (expected == 0 && timeout && !timeout->QuadPart)
++            return STATUS_TIMEOUT;
++
++#if defined(__aarch64__) && defined(__linux__)
++        if (max_ticks > 0 && expected == 0 && entry->f.spin_ticks > 0)
++        {
++            ULONG budget = entry->f.spin_ticks;
++
++            if (budget > max_ticks) budget = max_ticks;
++            if (timeout)
++            {
++                LONGLONG timeleft = update_timeout( end );
++                if (timeleft <= 0)
++                    budget = 0;
++                else if (timeleft < 10000)
++                {
++                    ULONGLONG rem_ticks = ((ULONGLONG)timeleft * alert_spin_cntfrq) / TICKSPERSEC;
++                    if (budget > rem_ticks) budget = (ULONG)rem_ticks;
++                }
++            }
++
++            if (budget > 0)
++            {
++                enter_ts = alert_spin_read_cnt();
++                have_enter_ts = TRUE;
++                spun = TRUE;
++
++                do
++                {
++                    if (__atomic_load_n( futex, __ATOMIC_ACQUIRE ) == 1) break;
++                    __asm__ volatile( "isb\n\tisb\n\tisb\n\tisb" );
++                } while (alert_spin_read_cnt() - enter_ts < budget);
++
++                expected = 1;
++                if (__atomic_compare_exchange_n( futex, &expected, 0, FALSE,
++                                                 __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
++                {
++                    ULONGLONG wait_ticks = alert_spin_read_cnt() - enter_ts;
++                    ULONG wt = wait_ticks > max_ticks ? max_ticks : (ULONG)wait_ticks;
++                    ULONG ewma = entry->f.ewma_ticks ? ((entry->f.ewma_ticks * 3 + wt) >> 2) : wt;
++                    ULONG next_spin = ewma * 2;
++
++                    if (next_spin < alert_spin_min_ticks) next_spin = alert_spin_min_ticks;
++                    if (next_spin > max_ticks) next_spin = max_ticks;
++                    entry->f.ewma_ticks = ewma;
++                    entry->f.spin_ticks = next_spin;
++                    entry->f.miss_streak = 0;
++                    entry->f.cooldown = 0;
++                    return STATUS_ALERTED;
++                }
++
++                if (timeout && update_timeout( end ) == 0)
++                {
++                    expected = 1;
++                    if (__atomic_compare_exchange_n( futex, &expected, 0, FALSE,
++                                                     __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
++                        return STATUS_ALERTED;
++                    entry->f.spin_ticks = 0;
++                    entry->f.ewma_ticks = 0;
++                    entry->f.miss_streak = 0;
++                    return STATUS_TIMEOUT;
++                }
++            }
++        }
++
++        if (max_ticks > 0 && !have_enter_ts)
++        {
++            enter_ts = alert_spin_read_cnt();
++            have_enter_ts = TRUE;
++        }
++#endif
++
+         for (;;)
+         {
+-            LONG expected = 1;
++            expected = 1;
+             if (__atomic_compare_exchange_n( futex, &expected, 0, FALSE,
+                                              __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
+                 break;
+@@ -3908,9 +4103,67 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
+                 expected = 2;
+                 if (__atomic_compare_exchange_n( futex, &expected, 0, FALSE,
+                                                  __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
++                {
++#if defined(__aarch64__) && defined(__linux__)
++                    entry->f.spin_ticks = 0;
++                    entry->f.ewma_ticks = 0;
++                    entry->f.miss_streak = 0;
++#endif
+                     return STATUS_TIMEOUT;
++                }
++            }
++        }
++
++#if defined(__aarch64__) && defined(__linux__)
++        if (have_enter_ts && max_ticks > 0)
++        {
++            ULONGLONG total_wait = alert_spin_read_cnt() - enter_ts;
++
++            if (total_wait >= alert_spin_short_wake_ticks)
++            {
++                entry->f.spin_ticks = 0;
++                entry->f.ewma_ticks = 0;
++                entry->f.miss_streak = 0;
++                entry->f.cooldown = 0;
++            }
++            else if (spun)
++            {
++                if (total_wait <= max_ticks && entry->f.spin_ticks < max_ticks && !entry->f.miss_streak)
++                {
++                    ULONG target = (ULONG)(total_wait + (total_wait >> 1));
++                    if (target < alert_spin_min_ticks) target = alert_spin_min_ticks;
++                    if (target > max_ticks) target = max_ticks;
++                    entry->f.spin_ticks = target;
++                    entry->f.miss_streak = 1;
++                }
++                else
++                {
++                    if (entry->f.miss_streak < 255) entry->f.miss_streak++;
++                    if (entry->f.miss_streak == 1)
++                        entry->f.spin_ticks >>= 1;
++                    else
++                    {
++                        entry->f.spin_ticks = 0;
++                        entry->f.cooldown = 8;
++                    }
++                }
++            }
++            else
++            {
++                if (entry->f.cooldown > 0)
++                    entry->f.cooldown--;
++                else
++                {
++                    ULONG target = (ULONG)(total_wait + (total_wait >> 1));
++                    if (target < alert_spin_min_ticks) target = alert_spin_min_ticks;
++                    if (target > max_ticks) target = max_ticks;
++                    entry->f.spin_ticks = target;
++                    entry->f.ewma_ticks = total_wait > max_ticks ? max_ticks : (ULONG)total_wait;
++                    entry->f.miss_streak = 0;
++                }
+             }
+         }
++#endif
+ 
+         if (alert_simulate_sched_quantum && waited)
+             usleep(0);

@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Contract tests for the carried ARM64/ARM64EC Wine ntdll performance patches."""
+
+import hashlib
+import json
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PROTON_DIR = ROOT / "proton"
+DOC_PATH = PROTON_DIR / "arm64-ntdll-perf.md"
+TEST_C_PATH = PROTON_DIR / "ntdll-arm64-perf-test.c"
+
+EXPECTED_PATCHES = [
+    ("wine-arm64-el0-qpc.patch", ["dlls/ntdll/ntdll.spec", "dlls/ntdll/time.c"]),
+    ("wine-arm64-slim-syscall-dispatcher.patch", ["dlls/ntdll/unix/signal_arm64.c"]),
+    ("wine-arm64-alert-futex.patch", ["dlls/ntdll/unix/sync.c"]),
+    ("wine-arm64-futex-queue-fast-wake.patch", ["dlls/ntdll/sync.c"]),
+    ("wine-arm64-alert-adaptive-spin.patch", ["dlls/ntdll/unix/sync.c"]),
+    (
+        "wine-ntdll-unwind-seqlock-cache.patch",
+        [
+            "dlls/ntdll/signal_arm.c",
+            "dlls/ntdll/signal_arm64.c",
+            "dlls/ntdll/signal_arm64ec.c",
+            "dlls/ntdll/signal_x86_64.c",
+            "dlls/ntdll/unwind.c",
+        ],
+    ),
+    ("wine-ntdll-virtual-query-seqlock.patch", ["dlls/ntdll/unix/virtual.c"]),
+]
+
+
+class TestProtonNtdllPerfPatches(unittest.TestCase):
+    def test_patches_exist_and_have_valid_headers(self):
+        doc_text = DOC_PATH.read_text(encoding="utf-8")
+        for filename, expected_files in EXPECTED_PATCHES:
+            path = PROTON_DIR / filename
+            self.assertTrue(path.is_file(), f"missing patch: {path}")
+            self.assertIn(filename, doc_text, f"{filename} not documented in {DOC_PATH.name}")
+
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("\nSubject: [PATCH] ntdll:", text, f"{filename}: missing Subject header")
+            self.assertIn("License: LGPL-2.1-or-later", text, f"{filename}: missing LGPL license header")
+            self.assertIn("Signed-off-by:", text, f"{filename}: missing Signed-off-by trailer")
+
+            diff_files = re.findall(r"^diff --git a/(.+?) b/\1$", text, re.MULTILINE)
+            self.assertEqual(
+                sorted(diff_files),
+                sorted(expected_files),
+                f"{filename}: unexpected touched files {diff_files}",
+            )
+            self.assertIn("\n@@ ", text, f"{filename}: missing unified diff hunks")
+
+    def test_verification_harness_license_and_doc_reference(self):
+        self.assertTrue(TEST_C_PATH.is_file(), f"missing test source: {TEST_C_PATH}")
+        c_text = TEST_C_PATH.read_text(encoding="utf-8")
+        self.assertIn("SPDX-License-Identifier: MIT", c_text)
+        self.assertIn("__wine_qpc_arm64_info", c_text)
+        self.assertIn("WINE_ALERT_SPIN_US", c_text)
+        self.assertIn(TEST_C_PATH.name, DOC_PATH.read_text(encoding="utf-8"))
+
+    def test_existing_guarded_ntdll_lock_intact(self):
+        lock = json.loads((PROTON_DIR / "guarded-proton-source-lock.json").read_text(encoding="utf-8"))
+        guard_patch = PROTON_DIR / "wine-arm64-sve-payload-guard.patch"
+        digest = hashlib.sha256(guard_patch.read_bytes()).hexdigest()
+        self.assertEqual(digest, lock["guard"]["public_patch_sha256"])
+
+
+if __name__ == "__main__":
+    unittest.main()

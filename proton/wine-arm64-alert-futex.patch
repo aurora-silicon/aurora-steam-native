@@ -1,0 +1,186 @@
+From: AxxzyWasTaken <axxzytte@gmail.com>
+Subject: [PATCH] ntdll: Use 3-state futex, inline svc, and 128-byte padding for thread alerts
+
+License: LGPL-2.1-or-later, matching dlls/ntdll/unix/sync.c.
+That file carries Copyright 1996, 1997, 1998 Marcus Meissner,
+Copyright 1997, 1999 Alexandre Julliard, Copyright 1999, 2000 Juergen Schmied,
+and Copyright 2003 Eric Pouech.
+
+Switch tid_alert_entry->futex to a 3-state protocol (0=idle, 1=alerted,
+2=waiting) using __atomic_exchange_n (swpal on ARMv8.2+) in
+NtAlertThreadByThreadId so kernel FUTEX_WAKE_PRIVATE is only issued when
+a waiter is actually blocked in futex_wait, and handle timeout races via
+CAS(2->0) in NtWaitForAlertByThreadId.
+
+Replace libc syscall@plt with an inline AArch64 svc #0 helper for
+__NR_futex, pad union tid_alert_entry to 128 bytes on AArch64 to prevent
+cache-line false sharing across threads, and fix the off-by-one bounds
+check on tid_alert_blocks.
+
+Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
+---
+ dlls/ntdll/unix/sync.c | 86 ++++++++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 79 insertions(+), 7 deletions(-)
+
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 0e57c34f..e16c5f28 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -235,6 +235,39 @@ void init_coarse_monotonic_clock(void)
+ 
+ #include <linux/futex.h>
+ 
++#ifdef __aarch64__
++static inline long futex_syscall( const LONG *addr, int op, int val, const struct timespec *timeout )
++{
++    register long x0 __asm__("x0") = (long)addr;
++    register long x1 __asm__("x1") = op;
++    register long x2 __asm__("x2") = val;
++    register long x3 __asm__("x3") = (long)timeout;
++    register long x4 __asm__("x4") = 0;
++    register long x5 __asm__("x5") = 0;
++    register long x8 __asm__("x8") = __NR_futex;
++
++    __asm__ volatile( "svc #0"
++                      : "+r"(x0)
++                      : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8)
++                      : "memory" );
++    return x0;
++}
++
++static inline int futex_wait( const LONG *addr, int val, struct timespec *timeout )
++{
++    return (int)futex_syscall( addr, FUTEX_WAIT_PRIVATE, val, timeout );
++}
++
++static inline int futex_wake_one( const LONG *addr )
++{
++    return (int)futex_syscall( addr, FUTEX_WAKE_PRIVATE, 1, NULL );
++}
++
++static inline BOOL futex_wait_timedout( int ret )
++{
++    return ret == -ETIMEDOUT;
++}
++#else
+ static inline int futex_wait( const LONG *addr, int val, struct timespec *timeout )
+ {
+ #if (defined(__i386__) || defined(__arm__)) && _TIME_BITS==64
+@@ -256,6 +289,12 @@ static inline int futex_wake_one( const LONG *addr )
+     return syscall( __NR_futex, addr, FUTEX_WAKE_PRIVATE, 1, NULL, 0, 0 );
+ }
+ 
++static inline BOOL futex_wait_timedout( int ret )
++{
++    return ret == -1 && errno == ETIMEDOUT;
++}
++#endif
++
+ #elif defined(__APPLE__)
+ 
+ #define USE_FUTEX
+@@ -320,6 +359,11 @@ static inline int futex_wake_one( const LONG *addr )
+     return __ulock_wake( UL_COMPARE_AND_WAIT, (void *)addr, 0 );
+ }
+ 
++static inline BOOL futex_wait_timedout( int ret )
++{
++    return ret == -1 && errno == ETIMEDOUT;
++}
++
+ #endif /* __APPLE__ */
+ 
+ /* create a struct security_descriptor and contained information in one contiguous piece of memory */
+@@ -3623,8 +3667,15 @@ union tid_alert_entry
+ #else
+     HANDLE event;
+ #endif
++#ifdef __aarch64__
++    char pad[128];
++#endif
+ };
+ 
++#ifdef __aarch64__
++C_ASSERT( sizeof(union tid_alert_entry) == 128 );
++#endif
++
+ #define TID_ALERT_BLOCK_SIZE (65536 / sizeof(union tid_alert_entry))
+ static union tid_alert_entry *tid_alert_blocks[4096];
+ 
+@@ -3640,7 +3691,7 @@ static BOOL is_alert_tid_valid( HANDLE tid )
+     unsigned int block_idx;
+ 
+     handle_to_index( tid, &block_idx );
+-    return block_idx <= ARRAY_SIZE(tid_alert_blocks);
++    return block_idx < ARRAY_SIZE(tid_alert_blocks);
+ }
+ 
+ static union tid_alert_entry *get_tid_alert_entry( HANDLE tid )
+@@ -3648,7 +3699,7 @@ static union tid_alert_entry *get_tid_alert_entry( HANDLE tid )
+     unsigned int block_idx, idx = handle_to_index( tid, &block_idx );
+     union tid_alert_entry *entry;
+ 
+-    if (block_idx > ARRAY_SIZE(tid_alert_blocks))
++    if (block_idx >= ARRAY_SIZE(tid_alert_blocks))
+     {
+         FIXME( "tid %p is too high\n", tid );
+         return NULL;
+@@ -3746,7 +3797,8 @@ NTSTATUS WINAPI NtAlertThreadByThreadId( HANDLE tid )
+ #ifdef USE_FUTEX
+     {
+         LONG *futex = &entry->futex;
+-        if (!InterlockedExchange( futex, 1 ))
++        /* 3-state futex: 0 = idle, 1 = alerted, 2 = waiting in kernel */
++        if (__atomic_exchange_n( futex, 1, __ATOMIC_SEQ_CST ) == 2)
+             futex_wake_one( futex );
+         return STATUS_SUCCESS;
+     }
+@@ -3820,8 +3872,22 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
+                 end = get_absolute_timeout( timeout );
+         }
+ 
+-        while (!InterlockedExchange( futex, 0 ))
++        for (;;)
+         {
++            LONG expected = 1;
++            if (__atomic_compare_exchange_n( futex, &expected, 0, FALSE,
++                                             __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
++                break;
++
++            if (expected == 0)
++            {
++                if (timeout && !timeout->QuadPart)
++                    return STATUS_TIMEOUT;
++                if (!__atomic_compare_exchange_n( futex, &expected, 2, FALSE,
++                                                  __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
++                    continue;
++            }
++
+             if (timeout)
+             {
+                 LONGLONG timeleft = update_timeout( end );
+@@ -3829,15 +3895,21 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
+ 
+                 timespec.tv_sec = timeleft / (ULONGLONG)TICKSPERSEC;
+                 timespec.tv_nsec = (timeleft % TICKSPERSEC) * 100;
+-                ret = futex_wait( futex, 0, &timespec );
++                ret = futex_wait( futex, 2, &timespec );
+             }
+             else
+-                ret = futex_wait( futex, 0, NULL );
++                ret = futex_wait( futex, 2, NULL );
+ 
+             if (!timeout || timeout->QuadPart)
+                 waited = TRUE;
+ 
+-            if (ret == -1 && errno == ETIMEDOUT) return STATUS_TIMEOUT;
++            if (futex_wait_timedout( ret ))
++            {
++                expected = 2;
++                if (__atomic_compare_exchange_n( futex, &expected, 0, FALSE,
++                                                 __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
++                    return STATUS_TIMEOUT;
++            }
+         }
+ 
+         if (alert_simulate_sched_quantum && waited)

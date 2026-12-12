@@ -1,0 +1,498 @@
+From: AxxzyWasTaken <axxzytte@gmail.com>
+Subject: [PATCH] ntdll: Add lockless seqlock fast path to NtQueryVirtualMemory(MemoryBasicInformation)
+
+License: LGPL-2.1-or-later, matching dlls/ntdll/unix/virtual.c.
+That file carries Copyright 1997, 2002, 2020 Alexandre Julliard.
+
+Add a 64-bit seqlock (virtual_seq, nesting-safe under virtual_mutex) and a
+lockless value-copy view cache (256-entry direct-mapped + 16-entry recent
+views ring, with per-slot seqlocks and a structural view generation counter)
+for current-process MemoryBasicInformation queries.
+
+Because the cache stores only (base, size, protect) value copies rather than
+struct file_view pointers, lockless readers never dereference views_tree or
+freeable view structs, and publish/read 2nd-level pages_vprot tables with
+acquire/release semantics via get_vprot_range_size_atomic(). On hits, queries
+skip server_enter_uninterrupted_section (2x rt_sigprocmask + virtual_mutex)
+completely, falling back cleanly on misses, SEC_RESERVE views, or contention.
+
+Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
+---
+ dlls/ntdll/unix/virtual.c | 271 +++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 270 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 3a64d0cf..43fcb1d6 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -28,6 +28,7 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <stdarg.h>
++#include <stdint.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include <stdlib.h>
+@@ -293,6 +294,124 @@ static const BYTE VIRTUAL_Win32Flags[16] =
+ };
+ 
+ static struct wine_rb_tree views_tree;
++
++/* Seqlock & lockless value-copy view cache for NtQueryVirtualMemory(MemoryBasicInformation).
++ * All writers hold virtual_mutex; virtual_seq_depth handles nested mutations cleanly. */
++#define VIRTUAL_VIEW_CACHE_SIZE 256
++#define VIRTUAL_VIEW_CACHE_MASK (VIRTUAL_VIEW_CACHE_SIZE - 1)
++#define VIRTUAL_RECENT_VIEWS_SIZE 16
++
++struct virtual_view_cache_slot
++{
++    uint32_t slot_seq;   /* odd = writer updating slot under virtual_mutex; even = stable */
++    uint32_t protect;    /* copy of view->protect */
++    uint64_t view_gen;   /* matches virtual_view_gen */
++    char    *base;       /* copy of view->base */
++    size_t   size;       /* copy of view->size */
++};
++
++static uint64_t virtual_seq;
++static uint64_t virtual_view_gen = 1;
++static unsigned int virtual_seq_depth;
++static struct virtual_view_cache_slot virtual_view_cache[VIRTUAL_VIEW_CACHE_SIZE];
++static struct virtual_view_cache_slot virtual_recent_views[VIRTUAL_RECENT_VIEWS_SIZE];
++static unsigned int virtual_recent_views_next;
++
++static inline void virtual_seq_write_begin( void )
++{
++    if (!virtual_seq_depth++)
++    {
++        uint64_t s = __atomic_load_n( &virtual_seq, __ATOMIC_RELAXED );
++        __atomic_store_n( &virtual_seq, s + 1, __ATOMIC_RELAXED );
++        __atomic_thread_fence( __ATOMIC_RELEASE );
++    }
++}
++
++static inline void virtual_seq_write_end( void )
++{
++    assert( virtual_seq_depth > 0 );
++    if (!--virtual_seq_depth)
++    {
++        uint64_t s = __atomic_load_n( &virtual_seq, __ATOMIC_RELAXED );
++        __atomic_store_n( &virtual_seq, s + 1, __ATOMIC_RELEASE );
++    }
++}
++
++static inline void virtual_view_gen_bump( void )
++{
++    uint64_t g = __atomic_load_n( &virtual_view_gen, __ATOMIC_RELAXED );
++    __atomic_store_n( &virtual_view_gen, g + 1, __ATOMIC_RELAXED );
++}
++
++static inline unsigned int virtual_view_cache_index( const void *base )
++{
++    size_t k = (size_t)base >> 16;
++    return (unsigned int)((k ^ (k >> 8) ^ (k >> 16)) & VIRTUAL_VIEW_CACHE_MASK);
++}
++
++static void virtual_view_cache_write_slot( struct virtual_view_cache_slot *slot,
++                                           char *view_base, size_t view_size,
++                                           unsigned int view_protect, uint64_t vgen )
++{
++    uint32_t s = __atomic_load_n( &slot->slot_seq, __ATOMIC_RELAXED );
++    __atomic_store_n( &slot->slot_seq, s + 1, __ATOMIC_RELAXED );
++    __atomic_thread_fence( __ATOMIC_RELEASE );
++    __atomic_store_n( &slot->base, view_base, __ATOMIC_RELAXED );
++    __atomic_store_n( &slot->size, view_size, __ATOMIC_RELAXED );
++    __atomic_store_n( &slot->protect, view_protect, __ATOMIC_RELAXED );
++    __atomic_store_n( &slot->view_gen, vgen, __ATOMIC_RELAXED );
++    __atomic_store_n( &slot->slot_seq, s + 2, __ATOMIC_RELEASE );
++}
++
++static void virtual_view_cache_record( const char *query_base, const struct file_view *view )
++{
++    uint64_t vgen;
++    unsigned int i;
++
++    if (!view || !view->size || (view->protect & SEC_RESERVE)) return;
++    vgen = __atomic_load_n( &virtual_view_gen, __ATOMIC_RELAXED );
++
++    virtual_view_cache_write_slot( &virtual_view_cache[virtual_view_cache_index( query_base )],
++                                   view->base, view->size, view->protect, vgen );
++
++    for (i = 0; i < VIRTUAL_RECENT_VIEWS_SIZE; i++)
++    {
++        if (virtual_recent_views[i].view_gen == vgen &&
++            virtual_recent_views[i].base == view->base)
++            return;
++    }
++    virtual_view_cache_write_slot( &virtual_recent_views[virtual_recent_views_next++ & (VIRTUAL_RECENT_VIEWS_SIZE - 1)],
++                                   view->base, view->size, view->protect, vgen );
++}
++
++static inline BOOL virtual_view_cache_probe_slot( const struct virtual_view_cache_slot *slot,
++                                                  const char *base, uint64_t vgen,
++                                                  char **view_base, size_t *view_size,
++                                                  unsigned int *view_protect )
++{
++    uint32_t s1 = __atomic_load_n( &slot->slot_seq, __ATOMIC_ACQUIRE );
++    char *vb;
++    size_t vs;
++
++    if (s1 & 1) return FALSE;
++    if (__atomic_load_n( &slot->view_gen, __ATOMIC_RELAXED ) != vgen) return FALSE;
++
++    vb = __atomic_load_n( &slot->base, __ATOMIC_RELAXED );
++    vs = __atomic_load_n( &slot->size, __ATOMIC_RELAXED );
++    if (base >= vb && (size_t)(base - vb) < vs)
++    {
++        unsigned int vp = __atomic_load_n( &slot->protect, __ATOMIC_RELAXED );
++        __atomic_thread_fence( __ATOMIC_ACQUIRE );
++        if (__atomic_load_n( &slot->slot_seq, __ATOMIC_RELAXED ) == s1)
++        {
++            *view_base = vb;
++            *view_size = vs;
++            *view_protect = vp;
++            return TRUE;
++        }
++    }
++    return FALSE;
++}
+ static pthread_mutex_t virtual_mutex;
+ 
+ static const UINT page_shift = 12;
+@@ -1339,6 +1458,64 @@ static SIZE_T get_vprot_range_size( char *base, SIZE_T size, BYTE mask, BYTE *vp
+     return size;
+ }
+ 
++/* Lockless atomic variant of get_vprot_range_size for seqlock readers.
++ * Returns 0 if any directory slot is unallocated or out of range so caller falls back. */
++static SIZE_T get_vprot_range_size_atomic( const char *base, SIZE_T size, BYTE mask, BYTE *vprot )
++{
++    static const UINT_PTR word_from_byte = (UINT_PTR)0x101010101010101;
++    static const UINT_PTR index_align_mask = sizeof(UINT_PTR) - 1;
++    SIZE_T curr_idx, start_idx, end_idx, aligned_start_idx;
++    UINT_PTR vprot_word, mask_word;
++    const BYTE *vprot_ptr;
++    BYTE first;
++
++    if (!size) return 0;
++    curr_idx = start_idx = (size_t)base >> page_shift;
++    end_idx = start_idx + (size >> page_shift);
++    if (end_idx <= start_idx) return 0;
++
++    aligned_start_idx = ROUND_SIZE( 0, start_idx, index_align_mask );
++    if (aligned_start_idx > end_idx) aligned_start_idx = end_idx;
++
++#ifdef _WIN64
++    if (end_idx > ((SIZE_T)pages_vprot_size << pages_vprot_shift)) return 0;
++    {
++        const BYTE *dir = __atomic_load_n( &pages_vprot[curr_idx >> pages_vprot_shift], __ATOMIC_ACQUIRE );
++        if (!dir) return 0;
++        vprot_ptr = dir + (curr_idx & pages_vprot_mask);
++    }
++#else
++    vprot_ptr = pages_vprot + curr_idx;
++#endif
++    first = __atomic_load_n( vprot_ptr, __ATOMIC_RELAXED );
++    *vprot = first;
++
++    for (; curr_idx < aligned_start_idx; ++curr_idx, ++vprot_ptr)
++        if ((first ^ __atomic_load_n( vprot_ptr, __ATOMIC_RELAXED )) & mask)
++            return (curr_idx - start_idx) << page_shift;
++
++    vprot_word = word_from_byte * first;
++    mask_word = word_from_byte * mask;
++    for (; curr_idx < end_idx; curr_idx += sizeof(UINT_PTR), vprot_ptr += sizeof(UINT_PTR))
++    {
++#ifdef _WIN64
++        if (!(curr_idx & pages_vprot_mask))
++        {
++            const BYTE *dir = __atomic_load_n( &pages_vprot[curr_idx >> pages_vprot_shift], __ATOMIC_ACQUIRE );
++            if (!dir) return 0;
++            vprot_ptr = dir;
++        }
++#endif
++        if ((vprot_word ^ __atomic_load_n( (const UINT_PTR *)vprot_ptr, __ATOMIC_RELAXED )) & mask_word)
++        {
++            for (; curr_idx < end_idx; ++curr_idx, ++vprot_ptr)
++                if ((first ^ __atomic_load_n( vprot_ptr, __ATOMIC_RELAXED )) & mask) break;
++            return (curr_idx - start_idx) << page_shift;
++        }
++    }
++    return size;
++}
++
+ /***********************************************************************
+  *           set_page_vprot
+  *
+@@ -1349,6 +1526,7 @@ static void set_page_vprot( const void *addr, size_t size, BYTE vprot )
+     size_t idx = (size_t)addr >> page_shift;
+     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+ 
++    virtual_seq_write_begin();
+ #ifdef _WIN64
+     while (idx >> pages_vprot_shift != end >> pages_vprot_shift)
+     {
+@@ -1360,6 +1538,7 @@ static void set_page_vprot( const void *addr, size_t size, BYTE vprot )
+ #else
+     memset( pages_vprot + idx, vprot, end - idx );
+ #endif
++    virtual_seq_write_end();
+ }
+ 
+ 
+@@ -1373,6 +1552,7 @@ static void set_page_vprot_bits( const void *addr, size_t size, BYTE set, BYTE c
+     size_t idx = (size_t)addr >> page_shift;
+     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+ 
++    virtual_seq_write_begin();
+ #ifdef _WIN64
+     for ( ; idx < end; idx++)
+     {
+@@ -1382,6 +1562,7 @@ static void set_page_vprot_bits( const void *addr, size_t size, BYTE set, BYTE c
+ #else
+     for ( ; idx < end; idx++) pages_vprot[idx] = (pages_vprot[idx] & ~clear) | set;
+ #endif
++    virtual_seq_write_end();
+ }
+ 
+ 
+@@ -1397,6 +1578,7 @@ static BOOL set_page_vprot_exec_write_protect( const void *addr, size_t size )
+     size_t idx = (size_t)addr >> page_shift;
+     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+ 
++    virtual_seq_write_begin();
+     for ( ; idx < end; idx++)
+     {
+         BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
+@@ -1404,6 +1586,7 @@ static BOOL set_page_vprot_exec_write_protect( const void *addr, size_t size )
+         *ptr |= VPROT_WRITEWATCH;
+         ret = TRUE;
+     }
++    virtual_seq_write_end();
+ #endif
+     return ret;
+ }
+@@ -1431,7 +1614,7 @@ static BOOL alloc_pages_vprot( const void *addr, size_t size )
+             ERR( "anon mmap error %s for vprot table, size %08lx\n", strerror(errno), pages_vprot_mask + 1 );
+             return FALSE;
+         }
+-        pages_vprot[i] = ptr;
++        __atomic_store_n( &pages_vprot[i], ptr, __ATOMIC_RELEASE );
+     }
+ #endif
+     return TRUE;
+@@ -1877,8 +2060,11 @@ static void free_view( struct file_view *view )
+  */
+ static void unregister_view( struct file_view *view )
+ {
++    virtual_seq_write_begin();
++    virtual_view_gen_bump();
+     free_ranges_remove_view( view );
+     wine_rb_remove( &views_tree, &view->entry );
++    virtual_seq_write_end();
+ }
+ 
+ 
+@@ -1889,11 +2075,14 @@ static void unregister_view( struct file_view *view )
+  */
+ static void delete_view( struct file_view *view ) /* [in] View */
+ {
++    virtual_seq_write_begin();
++    virtual_view_gen_bump();
+     if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
+     set_page_vprot( view->base, view->size, 0 );
+     if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
+     unregister_view( view );
+     free_view( view );
++    virtual_seq_write_end();
+ }
+ 
+ 
+@@ -1904,8 +2093,10 @@ static void delete_view( struct file_view *view ) /* [in] View */
+  */
+ static void register_view( struct file_view *view )
+ {
++    virtual_seq_write_begin();
+     wine_rb_put( &views_tree, view->base, &view->entry );
+     free_ranges_insert_view( view );
++    virtual_seq_write_end();
+ }
+ 
+ 
+@@ -1943,6 +2134,7 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
+         return STATUS_NO_MEMORY;
+     }
+ 
++    virtual_seq_write_begin();
+     view->base    = base;
+     view->size    = size;
+     view->protect = vprot;
+@@ -1951,6 +2143,7 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
+ 
+     register_view( view );
+     kernel_writewatch_register_range( view, view->base, view->size );
++    virtual_seq_write_end();
+ 
+     *view_ret = view;
+     return STATUS_SUCCESS;
+@@ -2132,8 +2325,11 @@ static void commit_arm64ec_map( struct file_view *view )
+     size_t size = ROUND_SIZE( start, end + 1 - start, page_mask );
+     void *base = ROUND_ADDR( (char *)arm64ec_view->base + start, page_mask );
+ 
++    virtual_seq_write_begin();
++    virtual_view_gen_bump();
+     view->protect |= VPROT_ARM64EC;
+     set_vprot( arm64ec_view, base, size, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED );
++    virtual_seq_write_end();
+ }
+ 
+ 
+@@ -2530,8 +2726,11 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+ 
+         TRACE( "found view %p, size %p, protect %#x.\n", view->base, (void *)view->size, view->protect );
+ 
++        virtual_seq_write_begin();
++        virtual_view_gen_bump();
+         view->protect = vprot | VPROT_PLACEHOLDER;
+         set_vprot( view, base, size, vprot );
++        virtual_seq_write_end();
+         if (vprot & VPROT_WRITEWATCH)
+         {
+             kernel_writewatch_register_range( view, base, size );
+@@ -2755,16 +2954,21 @@ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size
+         new_view->size    = (char *)view->base + view->size - (char *)new_view->base;
+         new_view->protect = view->protect;
+ 
++        virtual_seq_write_begin();
++        virtual_view_gen_bump();
+         unregister_view( view );
+         view->size = base - (char *)view->base;
+         register_view( view );
+         register_view( new_view );
++        virtual_seq_write_end();
+ 
+         VIRTUAL_DEBUG_DUMP_VIEW( view );
+         VIRTUAL_DEBUG_DUMP_VIEW( new_view );
+     }
+     else
+     {
++        virtual_seq_write_begin();
++        virtual_view_gen_bump();
+         unregister_view( view );
+         if (view->base == base)
+         {
+@@ -2774,6 +2978,7 @@ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size
+         else view->size = base - (char *)view->base;
+ 
+         register_view( view );
++        virtual_seq_write_end();
+         VIRTUAL_DEBUG_DUMP_VIEW( view );
+     }
+     return STATUS_SUCCESS;
+@@ -2810,8 +3015,11 @@ static NTSTATUS free_pages_preserve_placeholder( struct file_view *view, char *b
+         if (status) return status;
+     }
+ 
++    virtual_seq_write_begin();
++    virtual_view_gen_bump();
+     view->protect = VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER;
+     set_page_vprot( view->base, view->size, 0 );
++    virtual_seq_write_end();
+     anon_mmap_fixed( view->base, ROUND_SIZE( 0, view->size, host_page_mask ), PROT_NONE, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -2896,6 +3104,8 @@ static NTSTATUS coalesce_placeholders( struct file_view *view, char *base, size_
+ 
+     if (view_count < 2 || size != views_size) return STATUS_CONFLICTING_ADDRESSES;
+ 
++    virtual_seq_write_begin();
++    virtual_view_gen_bump();
+     for (i = 1; i < view_count; ++i)
+     {
+         curr_view = RB_ENTRY_VALUE( rb_next( &view->entry ), struct file_view, entry );
+@@ -2906,6 +3116,7 @@ static NTSTATUS coalesce_placeholders( struct file_view *view, char *base, size_
+     unregister_view( view );
+     view->size = views_size;
+     register_view( view );
++    virtual_seq_write_end();
+ 
+     VIRTUAL_DEBUG_DUMP_VIEW( view );
+ 
+@@ -6062,6 +6273,61 @@ static struct file_view *get_memory_region_size( char *base, char **region_start
+ }
+ 
+ 
++static BOOL try_fill_basic_memory_info_lockless( char *base, MEMORY_BASIC_INFORMATION *info )
++{
++    uint64_t seq1 = __atomic_load_n( &virtual_seq, __ATOMIC_ACQUIRE );
++    uint64_t vgen;
++    char *view_base;
++    size_t view_size, region_size;
++    unsigned int view_protect;
++    BYTE vprot;
++    MEMORY_BASIC_INFORMATION tmp;
++
++    if (seq1 & 1) return FALSE;
++    vgen = __atomic_load_n( &virtual_view_gen, __ATOMIC_RELAXED );
++
++    if (!virtual_view_cache_probe_slot( &virtual_view_cache[virtual_view_cache_index( base )],
++                                        base, vgen, &view_base, &view_size, &view_protect ))
++    {
++        unsigned int i;
++        BOOL found = FALSE;
++        for (i = 0; i < VIRTUAL_RECENT_VIEWS_SIZE; i++)
++        {
++            if (virtual_view_cache_probe_slot( &virtual_recent_views[i], base, vgen,
++                                               &view_base, &view_size, &view_protect ))
++            {
++                found = TRUE;
++                break;
++            }
++        }
++        if (!found) return FALSE;
++    }
++
++    if (view_protect & SEC_RESERVE) return FALSE;
++
++    region_size = get_vprot_range_size_atomic( base, view_size - (size_t)(base - view_base),
++                                               ~VPROT_WRITEWATCH, &vprot );
++    if (!region_size) return FALSE;
++
++    tmp.BaseAddress       = base;
++    tmp.AllocationBase    = view_base;
++    tmp.RegionSize        = region_size;
++    tmp.State             = (vprot & VPROT_COMMITTED) ? MEM_COMMIT : MEM_RESERVE;
++    tmp.Protect           = (vprot & VPROT_COMMITTED) ? get_win32_prot( vprot, view_protect ) : 0;
++    tmp.AllocationProtect = get_win32_prot( view_protect, view_protect );
++    if (view_protect & SEC_IMAGE) tmp.Type = MEM_IMAGE;
++    else if (view_protect & (SEC_FILE | SEC_RESERVE | SEC_COMMIT)) tmp.Type = MEM_MAPPED;
++    else tmp.Type = MEM_PRIVATE;
++
++    __atomic_thread_fence( __ATOMIC_ACQUIRE );
++    if (__atomic_load_n( &virtual_seq, __ATOMIC_RELAXED ) != seq1)
++        return FALSE;
++
++    *info = tmp;
++    return TRUE;
++}
++
++
+ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFORMATION *info )
+ {
+     char *base, *alloc_base, *alloc_end;
+@@ -6073,6 +6339,8 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
+ 
+     if (is_beyond_limit( base, 1, working_set_limit )) return STATUS_INVALID_PARAMETER;
+ 
++    if (try_fill_basic_memory_info_lockless( base, info )) return STATUS_SUCCESS;
++
+     /* Find the view containing the address */
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+@@ -6114,6 +6382,7 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
+         if (view->protect & SEC_IMAGE) info->Type = MEM_IMAGE;
+         else if (view->protect & (SEC_FILE | SEC_RESERVE | SEC_COMMIT)) info->Type = MEM_MAPPED;
+         else info->Type = MEM_PRIVATE;
++        virtual_view_cache_record( base, view );
+     }
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+ 

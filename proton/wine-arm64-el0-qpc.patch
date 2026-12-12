@@ -1,0 +1,383 @@
+From: AxxzyWasTaken <axxzytte@gmail.com>
+Subject: [PATCH] ntdll: Read RtlQueryPerformanceCounter from EL0 cntvct_el0 on ARM64/ARM64EC
+
+License: LGPL-2.1-or-later, matching dlls/ntdll/time.c and dlls/ntdll/ntdll.spec.
+dlls/ntdll/time.c carries Copyright 1999 Juergen Schmied, Copyright 2002 Rex Jolliff,
+and Copyright 2007 Dmitry Timoshkov.
+
+On ARM64 and ARM64EC, RtlQueryPerformanceCounter() currently always falls
+through to NtQueryPerformanceCounter(), paying a full Wine syscall dispatch
+and kernel clock_gettime() on every call.
+
+Add an EL0 architectural counter fast path using cntvctss_el0 when FEAT_ECV
+is advertised in /proc/cpuinfo (falling back to isb + cntvct_el0) and
+cntfrq_el0, anchored to NtQueryPerformanceCounter() via the tightest bracket
+with exact 128-bit fixed-point scaling. Promote the read-only-after-init
+calibration block to a 64-byte-aligned versioned struct (version=1) exported
+privately as __wine_qpc_arm64_info on arm64 and arm64ec so downstream
+emulators can consume the parameters directly while honoring initialization
+state and opt-out controls.
+
+Use an explicit register dependency on base_cnt in the fast-path counter
+reads instead of a memory clobber, and prevent IPA constant-return folding
+on the cold slow path so RtlQueryPerformanceCounter() shrink-wraps without
+stack frame setup. Honors WINE_DISABLE_QPC_TSC, WINE_COARSE_MONOTONIC_CLOCK,
+and WINE_ENABLE_QPC_TSC, and leaves KUSER_SHARED_DATA->QpcBypassEnabled
+untouched.
+
+Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
+---
+ dlls/ntdll/ntdll.spec |   1 +
+ dlls/ntdll/time.c     | 318 +++++++++++++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 318 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+index 32b1d5e3..404d1829 100644
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -1754,6 +1754,7 @@
+ @ extern -private __wine_syscall_dispatcher
+ @ extern -private __wine_unix_call_dispatcher
+ @ extern -private -arch=arm64ec __wine_unix_call_dispatcher_arm64ec
++@ extern -private -arch=arm64,arm64ec __wine_qpc_arm64_info
+ @ extern -private __wine_unixlib_handle
+ @ stdcall __wine_get_unix_env(ptr ptr long)
+ @ stdcall __wine_set_unix_env(ptr ptr)
+diff --git a/dlls/ntdll/time.c b/dlls/ntdll/time.c
+index b594b9b1..6fb6400f 100644
+--- a/dlls/ntdll/time.c
++++ b/dlls/ntdll/time.c
+@@ -687,6 +687,317 @@ static BOOL qpc_tsc_counter( LARGE_INTEGER *counter )
+     counter->QuadPart = sample.qpc;
+     return TRUE;
+ }
++#elif defined(__aarch64__) || defined(__arm64ec__)
++WINE_DECLARE_DEBUG_CHANNEL(qpc);
++
++#define QPC_ARM64_MAX_PROBES 64
++
++enum
++{
++    QPC_ARM64_DISABLED = -1,
++    QPC_ARM64_UNKNOWN = 0,
++    QPC_ARM64_INITING,
++    QPC_ARM64_READY,
++};
++
++struct __attribute__((aligned(64))) wine_qpc_arm64_info
++{
++    ULONG         version;   /* +0x00: 1 */
++    volatile LONG state;     /* +0x04: -1=DISABLED, 0=UNKNOWN, 1=INITING, 2=READY */
++    ULONG         use_ecv;   /* +0x08 */
++    ULONG         shift64;   /* +0x0c */
++    ULONGLONG     base_cnt;  /* +0x10 */
++    ULONGLONG     mult;      /* +0x18 */
++    LONGLONG      base_qpc;  /* +0x20 */
++    LONG          probes;    /* +0x28 */
++};
++
++C_ASSERT( offsetof(struct wine_qpc_arm64_info, version)  == 0x00 );
++C_ASSERT( offsetof(struct wine_qpc_arm64_info, state)    == 0x04 );
++C_ASSERT( offsetof(struct wine_qpc_arm64_info, use_ecv)  == 0x08 );
++C_ASSERT( offsetof(struct wine_qpc_arm64_info, shift64)  == 0x0c );
++C_ASSERT( offsetof(struct wine_qpc_arm64_info, base_cnt) == 0x10 );
++C_ASSERT( offsetof(struct wine_qpc_arm64_info, mult)     == 0x18 );
++C_ASSERT( offsetof(struct wine_qpc_arm64_info, base_qpc) == 0x20 );
++C_ASSERT( offsetof(struct wine_qpc_arm64_info, probes)   == 0x28 );
++
++struct wine_qpc_arm64_info __wine_qpc_arm64_info = { .version = 1 };
++
++static inline ULONGLONG qpc_arm64_read_cntfrq( void )
++{
++    ULONGLONG freq;
++    __asm__ volatile( "mrs %0, cntfrq_el0" : "=r"(freq) );
++    return freq;
++}
++
++static inline ULONGLONG qpc_arm64_read_cntvct( void )
++{
++    ULONGLONG cnt;
++    __asm__ volatile( "isb\n\tmrs %0, cntvct_el0" : "=r"(cnt) :: "memory" );
++    return cnt;
++}
++
++static inline ULONGLONG qpc_arm64_read_cntvctss( void )
++{
++    ULONGLONG cnt;
++    __asm__ volatile( "mrs %0, s3_3_c14_c0_6" : "=r"(cnt) :: "memory" );
++    return cnt;
++}
++
++static inline ULONGLONG qpc_arm64_read_cntvct_dep( ULONGLONG dep )
++{
++    ULONGLONG cnt;
++    __asm__ volatile( "isb\n\tmrs %0, cntvct_el0" : "=r"(cnt) : "r"(dep) );
++    return cnt;
++}
++
++static inline ULONGLONG qpc_arm64_read_cntvctss_dep( ULONGLONG dep )
++{
++    ULONGLONG cnt;
++    __asm__ volatile( "mrs %0, s3_3_c14_c0_6" : "=r"(cnt) : "r"(dep) );
++    return cnt;
++}
++
++static BOOL qpc_arm64_env_set( const WCHAR *name )
++{
++    UNICODE_STRING nameU, value;
++    WCHAR buffer[8];
++
++    RtlInitUnicodeString( &nameU, name );
++    value.Buffer = buffer;
++    value.MaximumLength = sizeof(buffer);
++    value.Length = 0;
++    if (RtlQueryEnvironmentVariable_U( NULL, &nameU, &value )) return FALSE;
++    return value.Length && buffer[0] != '0';
++}
++
++/* Does the host kernel use arch_sys_counter as its clocksource? 1 yes, 0 no, -1 unreadable. */
++static int qpc_arm64_kernel_clocksource( void )
++{
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING nameU;
++    IO_STATUS_BLOCK io;
++    LARGE_INTEGER offset;
++    HANDLE handle;
++    char buffer[32];
++    int ret = -1;
++
++    RtlInitUnicodeString( &nameU,
++        L"\\??\\unix\\sys\\devices\\system\\clocksource\\clocksource0\\current_clocksource" );
++    InitializeObjectAttributes( &attr, &nameU, OBJ_CASE_INSENSITIVE, NULL, NULL );
++    if (NtOpenFile( &handle, GENERIC_READ | SYNCHRONIZE, &attr, &io,
++                    FILE_SHARE_READ | FILE_SHARE_WRITE,
++                    FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE ))
++        return -1;
++    offset.QuadPart = 0;
++    if (!NtReadFile( handle, NULL, NULL, NULL, &io, buffer, sizeof(buffer), &offset, NULL ))
++        ret = io.Information >= 16 && !memcmp( buffer, "arch_sys_counter", 16 ) &&
++              (io.Information == 16 || buffer[16] == '\n');
++    NtClose( handle );
++    return ret;
++}
++
++/* Check once at startup whether Linux advertises FEAT_ECV ("ecv") in /proc/cpuinfo. */
++static BOOL qpc_arm64_has_ecv( void )
++{
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING nameU;
++    IO_STATUS_BLOCK io;
++    LARGE_INTEGER offset;
++    HANDLE handle;
++    char buffer[2048];
++    BOOL found = FALSE;
++
++    RtlInitUnicodeString( &nameU, L"\\??\\unix\\proc\\cpuinfo" );
++    InitializeObjectAttributes( &attr, &nameU, OBJ_CASE_INSENSITIVE, NULL, NULL );
++    if (NtOpenFile( &handle, GENERIC_READ | SYNCHRONIZE, &attr, &io,
++                    FILE_SHARE_READ | FILE_SHARE_WRITE,
++                    FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE ))
++        return FALSE;
++    offset.QuadPart = 0;
++    if (!NtReadFile( handle, NULL, NULL, NULL, &io, buffer, sizeof(buffer) - 1, &offset, NULL ) &&
++        io.Information > 0)
++    {
++        const char *p = buffer, *end = buffer + io.Information;
++
++        buffer[io.Information] = '\0';
++        while (p < end)
++        {
++            const char *line_end = memchr( p, '\n', end - p );
++            if (!line_end) line_end = end;
++            if ((size_t)(line_end - p) >= 8 && !memcmp( p, "Features", 8 ))
++            {
++                const char *colon = memchr( p, ':', line_end - p );
++                if (colon)
++                {
++                    const char *tok = colon + 1;
++                    while (tok < line_end)
++                    {
++                        const char *tok_end;
++                        while (tok < line_end && (*tok == ' ' || *tok == '\t')) tok++;
++                        tok_end = tok;
++                        while (tok_end < line_end && *tok_end != ' ' && *tok_end != '\t') tok_end++;
++                        if (tok_end - tok == 3 && !memcmp( tok, "ecv", 3 ))
++                        {
++                            found = TRUE;
++                            break;
++                        }
++                        tok = tok_end;
++                    }
++                }
++                break;
++            }
++            p = line_end + 1;
++        }
++    }
++    NtClose( handle );
++    return found;
++}
++
++static void __attribute__((noinline, cold)) qpc_arm64_init( void )
++{
++    ULONGLONG freq, best_span = ~0ull, base_cnt = 0;
++    LONGLONG base_qpc = 0;
++    BOOL use_ecv;
++    int i;
++
++    if (qpc_arm64_env_set( L"WINE_DISABLE_QPC_TSC" ) ||
++        qpc_arm64_env_set( L"WINE_COARSE_MONOTONIC_CLOCK" ))
++    {
++        TRACE_(qpc)( "disabled by environment\n" );
++        __atomic_store_n( &__wine_qpc_arm64_info.state, QPC_ARM64_DISABLED, __ATOMIC_RELEASE );
++        return;
++    }
++
++    freq = qpc_arm64_read_cntfrq();
++    if (!freq)
++    {
++        TRACE_(qpc)( "cntfrq_el0 is zero, using syscall path\n" );
++        __atomic_store_n( &__wine_qpc_arm64_info.state, QPC_ARM64_DISABLED, __ATOMIC_RELEASE );
++        return;
++    }
++
++    if (!qpc_arm64_env_set( L"WINE_ENABLE_QPC_TSC" ))
++    {
++        int cs = qpc_arm64_kernel_clocksource();
++        if (cs < 0 && ++__wine_qpc_arm64_info.probes < QPC_ARM64_MAX_PROBES)
++        {
++            __atomic_store_n( &__wine_qpc_arm64_info.state, QPC_ARM64_UNKNOWN, __ATOMIC_RELEASE );
++            return;
++        }
++        if (cs <= 0)
++        {
++            TRACE_(qpc)( "kernel clocksource is not arch_sys_counter, using syscall path\n" );
++            __atomic_store_n( &__wine_qpc_arm64_info.state, QPC_ARM64_DISABLED, __ATOMIC_RELEASE );
++            return;
++        }
++    }
++
++    use_ecv = qpc_arm64_has_ecv();
++
++    /* Anchor epoch against NtQueryPerformanceCounter() using the tightest bracket.
++     * Using the lower-bound counter c0 guarantees monotonicity across the switch
++     * from NtQueryPerformanceCounter() to EL0 counter reads. */
++    for (i = 0; i < 8; i++)
++    {
++        LARGE_INTEGER q;
++        ULONGLONG c0, c1;
++
++        c0 = use_ecv ? qpc_arm64_read_cntvctss() : qpc_arm64_read_cntvct();
++        NtQueryPerformanceCounter( &q, NULL );
++        c1 = use_ecv ? qpc_arm64_read_cntvctss() : qpc_arm64_read_cntvct();
++
++        if (c1 >= c0 && (c1 - c0) < best_span)
++        {
++            best_span = c1 - c0;
++            base_cnt = c0;
++            base_qpc = q.QuadPart;
++            if (best_span <= freq / 20000) break;
++        }
++    }
++
++    if (best_span == ~0ull)
++    {
++        __atomic_store_n( &__wine_qpc_arm64_info.state, QPC_ARM64_DISABLED, __ATOMIC_RELEASE );
++        return;
++    }
++
++    if (freq > TICKSPERSEC)
++    {
++        __wine_qpc_arm64_info.mult = (ULONGLONG)((((unsigned __int128)TICKSPERSEC << 64) + (freq / 2)) / freq);
++        __wine_qpc_arm64_info.shift64 = TRUE;
++    }
++    else
++    {
++        __wine_qpc_arm64_info.mult = (ULONGLONG)((((unsigned __int128)TICKSPERSEC << 32) + (freq / 2)) / freq);
++        __wine_qpc_arm64_info.shift64 = FALSE;
++    }
++    __wine_qpc_arm64_info.base_cnt = base_cnt;
++    __wine_qpc_arm64_info.base_qpc = base_qpc;
++    __wine_qpc_arm64_info.use_ecv = use_ecv;
++
++    TRACE_(qpc)( "using EL0 %s at %I64u Hz (span %I64u ticks)\n",
++                 use_ecv ? "cntvctss_el0" : "cntvct_el0", freq, best_span );
++    __atomic_store_n( &__wine_qpc_arm64_info.state, QPC_ARM64_READY, __ATOMIC_RELEASE );
++}
++
++static BOOL __attribute__((noinline, cold)) qpc_arm64_slow( LONG state, LARGE_INTEGER *counter )
++{
++    BOOL ret = TRUE;
++
++    if (state == QPC_ARM64_UNKNOWN)
++    {
++        if (InterlockedCompareExchange( (LONG *)&__wine_qpc_arm64_info.state, QPC_ARM64_INITING,
++                                        QPC_ARM64_UNKNOWN ) == QPC_ARM64_UNKNOWN)
++            qpc_arm64_init();
++    }
++    NtQueryPerformanceCounter( counter, NULL );
++    /* Prevent IPA constant-return folding so RtlQueryPerformanceCounter tail-calls cleanly. */
++    __asm__( "" : "+r"(ret) );
++    return ret;
++}
++
++static BOOL __attribute__((noinline, cold)) qpc_arm64_finish_shift32( ULONGLONG delta, ULONGLONG mult,
++                                                                      LONGLONG base_qpc,
++                                                                      LARGE_INTEGER *counter )
++{
++    BOOL ret = TRUE;
++    ULONGLONG ticks = (ULONGLONG)(((unsigned __int128)delta * mult) >> 32);
++
++    counter->QuadPart = base_qpc + (LONGLONG)ticks;
++    __asm__( "" : "+r"(ret) );
++    return ret;
++}
++
++static inline BOOL qpc_arm64_counter( LARGE_INTEGER *counter )
++{
++    const struct wine_qpc_arm64_info *info = &__wine_qpc_arm64_info;
++    LONG state = __atomic_load_n( &info->state, __ATOMIC_ACQUIRE );
++
++    if (__builtin_expect( state == QPC_ARM64_READY, 1 ))
++    {
++        ULONG use_ecv      = info->use_ecv;
++        ULONG shift64      = info->shift64;
++        ULONGLONG base_cnt = info->base_cnt;
++        ULONGLONG mult     = info->mult;
++        LONGLONG base_qpc  = info->base_qpc;
++        ULONGLONG cnt = use_ecv ? qpc_arm64_read_cntvctss_dep( base_cnt )
++                                : qpc_arm64_read_cntvct_dep( base_cnt );
++        ULONGLONG delta, ticks;
++
++        if (__builtin_expect( cnt < base_cnt, 0 ))
++            return qpc_arm64_slow( QPC_ARM64_DISABLED, counter );
++        delta = cnt - base_cnt;
++        if (__builtin_expect( shift64, 1 ))
++        {
++            ticks = (ULONGLONG)(((unsigned __int128)delta * mult) >> 64);
++            counter->QuadPart = base_qpc + (LONGLONG)ticks;
++            return TRUE;
++        }
++        return qpc_arm64_finish_shift32( delta, mult, base_qpc, counter );
++    }
++    return qpc_arm64_slow( state, counter );
++}
+ #endif
+ 
+ /******************************************************************************
+@@ -696,9 +1007,14 @@ BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter
+ {
+ #if defined(__x86_64__) && !defined(__arm64ec__)
+     if (qpc_tsc_counter( counter )) return TRUE;
+-#endif
+     NtQueryPerformanceCounter( counter, NULL );
+     return TRUE;
++#elif defined(__aarch64__) || defined(__arm64ec__)
++    return qpc_arm64_counter( counter );
++#else
++    NtQueryPerformanceCounter( counter, NULL );
++    return TRUE;
++#endif
+ }
+ 
+ /******************************************************************************
