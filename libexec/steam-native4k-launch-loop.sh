@@ -120,6 +120,38 @@ exec "$AURORA_USERPAGES_LAUNCHER" 4k /bin/bash -c '
   if [ ! -r "$HOME/.steam/sdk64/steamclient.so" ]; then
    printf "Warning: %s/.steam/sdk64/steamclient.so does not resolve; x86_64/FEX games need linux64/steamclient.so\n" "$HOME" >&2
   fi
+  # The vendor steam.sh links ~/.steam/bin32 and bin64 to the runtime directories before every start, and
+  # Steam builds the LD_PRELOAD of each game of gameoverlayrenderer.so from them (bin64/../steamrtarm64 for arm64).
+  # The native entry does not make the links and an update removes them, so redo them before each start.
+  for aurora_link in bin32:ubuntu12_32 bin64:ubuntu12_64; do
+   aurora_target="$AURORA_STEAM_ROOT/${aurora_link#*:}"
+   if [ -d "$aurora_target" ]; then
+    ln -sfn -- "$aurora_target" "$HOME/.steam/${aurora_link%%:*}"
+   fi
+  done
+  # Steam registers its Vulkan overlay layer for i386 and x86_64 only. Register the arm64 build for native
+  # arm64 games (Proton aarch64, FEX ARM64EC): enable_environment keeps it out of everything Steam did not start.
+  aurora_overlay="$AURORA_STEAM_ROOT/steamrtarm64/steamoverlayvulkanlayer.so"
+  aurora_layers="${XDG_DATA_HOME:-$HOME/.local/share}/vulkan/implicit_layer.d"
+  if [ -r "$aurora_overlay" ] && [ ! -e "$aurora_layers/steamoverlay_arm64.json" ]; then
+   mkdir -p -- "$aurora_layers"
+   cat > "$aurora_layers/aurora-steamoverlay_arm64.json.tmp" <<AURORA_LAYER_EOF
+{
+	"file_format_version" : "1.0.0",
+	"layer" : {
+		"name": "VK_LAYER_VALVE_steam_overlay_arm64",
+		"type": "GLOBAL",
+		"library_path": "$aurora_overlay",
+		"api_version": "1.3.207",
+		"implementation_version": "1",
+		"description": "Steam Overlay Layer",
+		"disable_environment": { "DISABLE_VK_LAYER_VALVE_steam_overlay_1": "1" },
+		"enable_environment": { "ENABLE_VK_LAYER_VALVE_steam_overlay_1": "1" }
+	}
+}
+AURORA_LAYER_EOF
+   mv -f -- "$aurora_layers/aurora-steamoverlay_arm64.json.tmp" "$aurora_layers/aurora-steamoverlay_arm64.json"
+  fi
   printf "Aurora native Steam parent_pid=%s pages=4096 requested_restarts=%s\n" "$$" "$AURORA_RESTARTS" >&2
   sha256sum "$AURORA_NATIVE_BINARY" >&2
   if [ -n "$AURORA_BETA" ]; then
