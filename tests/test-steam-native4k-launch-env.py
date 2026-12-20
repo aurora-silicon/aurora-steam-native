@@ -15,11 +15,18 @@ LOOP = Path(__file__).parents[1] / "libexec/steam-native4k-launch-loop.sh"
 class LaunchEnvironment(unittest.TestCase):
     def run_loop(self, provider_exists=True, caller_provider=None, soft_nofile=None, launcher_from_path=False,
                  libpng=None, caller_preload=None, beta=None, extra_args=(), sdk64_present=False,
-                 fex_profilestats=None, extra_env=None, expect_rc=0):
+                 fex_profilestats=None, extra_env=None, expect_rc=0, bridge=()):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             steam = root / "steam/steamrtarm64/steam"
             steam.parent.mkdir(parents=True)
+            loop = LOOP
+            if bridge:
+                loop = root / LOOP.name
+                shutil.copy2(LOOP, loop)
+                (steam.parent / "streaming_client").touch(mode=0o755)
+                for lib in bridge:
+                    (root / lib).touch()
             report = root / "report"
             # Stands in for the client: record the preload and args it starts with.
             steam.write_text("#!/bin/sh\necho \"preload=${LD_PRELOAD-<unset>}\" >> \"$REPORT\"\n"
@@ -89,7 +96,7 @@ class LaunchEnvironment(unittest.TestCase):
                 if soft_nofile is not None:
                     hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
                     resource.setrlimit(resource.RLIMIT_NOFILE, (soft_nofile, hard))
-            proc = subprocess.run([str(LOOP), *extra_args], env=env, preexec_fn=limit, timeout=30)
+            proc = subprocess.run([str(loop), *extra_args], env=env, preexec_fn=limit, timeout=30)
             self.assertEqual(proc.returncode, expect_rc)
             values = dict(line.split("=", 1) for line in report.read_text().splitlines()) if report.exists() else {}
             values["_console_log"] = (root / "console.log").read_text() if (root / "console.log").exists() else ""
@@ -120,6 +127,22 @@ class LaunchEnvironment(unittest.TestCase):
         # Proton tools launched by Steam read AURORA_USERPAGES_LAUNCHER from their environment.
         values, _, found, _ = self.run_loop(launcher_from_path=True)
         self.assertEqual(values["launcher"], found)
+
+    def test_complete_remote_play_pair_keeps_libpng_and_caller_preloads(self):
+        values, _, _, png = self.run_loop(libpng="fake", caller_preload="/opt/other.so",
+                                          bridge=("remote-play.so", "remote-play-va.so"))
+        self.assertEqual(values["preload"], f"{png}:/opt/other.so:{Path(png).parent}/remote-play.so")
+        self.assertEqual(values["launcher_preload"], "/opt/other.so")
+        self.assertEqual(values["check_preload"], "/opt/other.so")
+
+    def test_remote_play_with_libpng_disabled(self):
+        values, _, _, _ = self.run_loop(libpng="", bridge=("remote-play.so", "remote-play-va.so"))
+        self.assertTrue(values["preload"].endswith("/remote-play.so"))
+        self.assertNotIn(":", values["preload"])
+
+    def test_incomplete_remote_play_pair_is_ignored(self):
+        values, _, _, _ = self.run_loop(libpng="", bridge=("remote-play.so",))
+        self.assertEqual(values["preload"], "<unset>")
 
     def test_host_libpng_is_preloaded(self):
         # The client's exported private libpng must not mix with the host copy SDL3_image loads.

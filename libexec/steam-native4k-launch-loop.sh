@@ -73,6 +73,14 @@ if [ -n "$AURORA_STEAM_LIBPNG" ] && [ -r "$AURORA_STEAM_LIBPNG" ]; then
 else
  unset AURORA_STEAM_CLIENT_PRELOAD
 fi
+# The native streaming_client inherits the client preload. The small shim
+# opens its VA backend only on a stateless H.264 probe in that executable.
+aurora_libexec=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+if [[ "$aurora_libexec" != *[[:space:]:]* ]] && [ -x "$AURORA_STEAM_ROOT/steamrtarm64/streaming_client" ] &&
+   [ -r "$aurora_libexec/remote-play.so" ] && [ -r "$aurora_libexec/remote-play-va.so" ]; then
+ aurora_preload=${AURORA_STEAM_CLIENT_PRELOAD:-${LD_PRELOAD:-}}
+ export AURORA_STEAM_CLIENT_PRELOAD="${aurora_preload:+$aurora_preload:}$aurora_libexec/remote-play.so"
+fi
 # The session can retain an older deprecated ICD override after the Steam
 # wrapper selects a newer prefix. Keep one source of Vulkan driver selection
 # for Steam and every runtime child; older loaders use their default catalog.
