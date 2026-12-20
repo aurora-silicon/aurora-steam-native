@@ -4,8 +4,10 @@ CFLAGS ?= -O2 -g
 libs = libavcodec libavutil libva
 shared = $(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -fPIC -shared $(LDFLAGS) -Wl,-z,defs
 # Steam bundles stripped versions of the same FFmpeg sonames. Prefer the
-# distribution codec ABI only for this dynamically loaded backend.
-host = -Wl,--disable-new-dtags,-rpath,$(shell pkg-config --variable=libdir libavcodec)
+# distribution codec ABI only for this dynamically loaded backend, putting
+# Fedora's libavcodec-freeworld directory ahead of libdir so it is not shadowed.
+avcodec_libdir := $(shell pkg-config --variable=libdir libavcodec)
+host = -Wl,--disable-new-dtags,-rpath,$(avcodec_libdir)/ffmpeg:$(avcodec_libdir)
 all: remote-play.so remote-play-va.so
 
 remote-play.so: preload.c bridge.h
