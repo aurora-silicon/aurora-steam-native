@@ -40,8 +40,17 @@ Cyberpunk repeatedly copies 864 bytes into the same view constant buffer.
 For recognized shaders that read just this prefix, give each list private
 descriptor slots owned by its command allocator. At submission, copy the
 current tables into those slots. A shadow cascade can use the upload
-directly and skip the isolated copy and transition when the next list
-overwrites the same prefix before any other use. Otherwise keep the copy.
+directly and skip the isolated copy and transition when a later list
+in the same submission overwrites the same prefix before any other use.
+The overwriting list can still use public descriptors. At a 2048 × 2048
+shadow release with a separate buffer activation, allow one intervening
+depth-only list after checking the allocations. Keep the activation, clear
+and barriers in their recorded positions. If the overwrite or independence
+checks fail, keep the copy.
+
+Track up to 4096 potentially aliasing slots per descriptor page. The
+previous limit of 2048 forced large shadow lists back to the public copy.
+The larger table costs 8 KiB per page. Overflow still keeps the copy.
 
 Split the reflection classifier from its three indirect dispatches after
 the argument and image transitions. When the shaders, resource transitions
