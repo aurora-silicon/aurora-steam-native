@@ -119,6 +119,34 @@ order; `wine-arm64-alert-adaptive-spin.patch` applies after
 `wine-arm64-sve-payload-guard.patch`, `wine-arm64ec-exception-record.patch`,
 or `wine-uninterrupted-section-abort.patch`.
 
+### GE-Proton11-9
+
+On Valve Wine `981e2f0b` with GE's patches and Staging `6cc805ea`, apply
+the SVE guard first. The dispatcher uses Wine's own context copies. This
+tree only defines the full floating-point flag, while 11-16 also supports
+partial updates. Both trees use the same dispatcher patch.
+
+For the Unix library apply, in order, `wine-arm64-alert-futex.patch`,
+`wine-arm64-alert-adaptive-spin.patch`, `wine-arm64-slim-syscall-dispatcher.patch`,
+`wine-ntdll-virtual-query-seqlock.patch` and `wine-uninterrupted-section-abort.patch`.
+
+For the PE library use `wine-arm64-el0-qpc.patch`,
+`ge-proton11-9/wine-arm64-futex-queue-fast-wake.patch` and
+`wine-ntdll-unwind-seqlock-cache.patch`. The 11-9 queue variant pairs
+the waiter's acquire load with a release after removing the entry and
+decrementing the count. Wake-all must copy the thread ID before the
+release because the stack entry can then disappear. Keep the top-level
+queue patch for 11-16. Skip the [exception record patch](arm64ec-exception-record.md)
+on 11-9.
+
+Build both PE views with `--enable-archs=arm64ec,aarch64` and run
+`python3 proton/ge-proton11-9/verify-ntdll.py STOCK/ntdll.dll BUILT/ntdll.dll`
+with an ARM64X-aware `llvm-readobj` on PATH. This checks both views for
+CHPE metadata, no imports and exactly one extra QPC export per view.
+Run the distribution's normal Unix ABI and ARM64X thunk inventory checks
+as well. On GE-Proton11-9 the inventory must still cover 2,334 thunks
+in 31 DLLs and exclude `ntdll.dll`.
+
 ### Staging status and build wiring
 
 No distribution package applies these seven patches yet. `aurora-proton` on

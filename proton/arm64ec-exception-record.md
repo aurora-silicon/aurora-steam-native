@@ -39,6 +39,13 @@ Experimental `experimental-11.0-20261112` (Wine `5b557605`) has the bug. Wine
 trees without `fc0d79cf5b`, such as `proton_11.0` and GE-Proton11, don't have
 it and don't need the patch.
 
+GE-Proton11-9 (Valve Wine `981e2f0b` with GE and Staging patches)
+already agrees on the record address. The ARM64EC dispatcher reserves
+`0xcd0` bytes for `union ARM64EC_NT_XCONTEXT`, then adds `0x3b0` to reach
+`exc_stack_layout.rec`. The x64 entry uses `0x30+0x3b0+0xcd0(%rsp)`,
+including its return address and stack adjustment. Keep this offset on
+11-9. Substituting `0x670` would move the pointer back by `0x660` bytes.
+
 ## Evidence
 
 Run on a MacBook Pro M4 Pro (J616s), kernel 7.3.0-m4.177, with Proton

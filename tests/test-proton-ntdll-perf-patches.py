@@ -17,6 +17,7 @@ EXPECTED_PATCHES = [
     ("wine-arm64-slim-syscall-dispatcher.patch", ["dlls/ntdll/unix/signal_arm64.c"]),
     ("wine-arm64-alert-futex.patch", ["dlls/ntdll/unix/sync.c"]),
     ("wine-arm64-futex-queue-fast-wake.patch", ["dlls/ntdll/sync.c"]),
+    ("ge-proton11-9/wine-arm64-futex-queue-fast-wake.patch", ["dlls/ntdll/sync.c"]),
     ("wine-arm64-alert-adaptive-spin.patch", ["dlls/ntdll/unix/sync.c"]),
     (
         "wine-ntdll-unwind-seqlock-cache.patch",
@@ -80,6 +81,15 @@ class TestProtonNtdllPerfPatches(unittest.TestCase):
 
         spin = (PROTON_DIR / "wine-arm64-alert-adaptive-spin.patch").read_text(encoding="utf-8")
         self.assertIn("if (expected == 0 && timeout && !timeout->QuadPart)\n+        {", spin)
+
+    def test_ge11_9_queue_releases_entries_after_accounting(self):
+        patch = (PROTON_DIR / "ge-proton11-9/wine-arm64-futex-queue-fast-wake.patch").read_text()
+        added = "\n".join(line[1:] for line in patch.splitlines() if line.startswith("+"))
+        self.assertIn("ReadPointerAcquire", added)
+        self.assertEqual(added.count("queue->waiters - 1"), 4)  # mismatch, timeout and both wakes
+        self.assertEqual(added.count("WritePointerRelease"), 2)
+        self.assertLess(added.index("tid = entry->tid"), added.index("WritePointerRelease"))
+        self.assertIn("tids[count++] = (HANDLE)(ULONG_PTR)tid;", added)
 
     def test_existing_guarded_ntdll_lock_intact(self):
         lock = json.loads((PROTON_DIR / "guarded-proton-source-lock.json").read_text(encoding="utf-8"))
