@@ -32,6 +32,8 @@ class LaunchEnvironment(unittest.TestCase):
             steam.write_text("#!/bin/sh\necho \"preload=${LD_PRELOAD-<unset>}\" >> \"$REPORT\"\n"
                              "echo \"args=$*\" >> \"$REPORT\"\n")
             steam.chmod(0o755)
+            for runtime in ("ubuntu12_32", "ubuntu12_64"):
+                (root / "steam" / runtime).mkdir()
             if sdk64_present:
                 sdk = root / ".steam/sdk64/steamclient.so"
                 sdk.parent.mkdir(parents=True)
@@ -184,6 +186,29 @@ class LaunchEnvironment(unittest.TestCase):
         self.assertIn("sdk64/steamclient.so does not resolve", missing["_console_log"])
         present, _, _, _ = self.run_loop(sdk64_present=True)
         self.assertNotIn("sdk64/steamclient.so does not resolve", present["_console_log"])
+
+    def test_runtime_links_are_created_and_refreshed(self):
+        with tempfile.TemporaryDirectory() as home:
+            aliases = Path(home) / ".steam"
+            self.run_loop(extra_env={"HOME": home})
+            for bits in ("32", "64"):
+                link = aliases / f"bin{bits}"
+                self.assertEqual(link.readlink().name, f"ubuntu12_{bits}")
+                link.unlink()
+                link.symlink_to("/old/steam")
+            self.run_loop(extra_env={"HOME": home})
+            for bits in ("32", "64"):
+                self.assertEqual((aliases / f"bin{bits}").readlink().name, f"ubuntu12_{bits}")
+
+    def test_runtime_links_leave_real_files_and_directories_alone(self):
+        with tempfile.TemporaryDirectory() as home:
+            aliases = Path(home) / ".steam"
+            (aliases / "bin32").mkdir(parents=True)
+            (aliases / "bin64").write_text("keep")
+            values, _, _, _ = self.run_loop(extra_env={"HOME": home})
+            self.assertIn("args", values)
+            self.assertEqual(list((aliases / "bin32").iterdir()), [])
+            self.assertEqual((aliases / "bin64").read_text(), "keep")
 
     def test_fex_profilestats_defaults_off_and_preserves_caller_override(self):
         default_values, _, _, _ = self.run_loop()
