@@ -191,6 +191,23 @@ class OfflineInstallerTest(unittest.TestCase):
             installer.install_client(self.root, self.cache, beta='../evil')
         self.assert_untouched()
 
+    def test_launcher_installs_remote_play_libraries_as_a_pair(self):
+        prefix = self.base / 'prefix'
+        source = self.base / 'source'
+        (source / 'libexec').mkdir(parents=True)
+        for name in ('bin', 'share'):
+            (source / name).symlink_to(installer.HERE / name)
+        for name in ('steam-native4k-launch-loop.sh', 'aurora-core-pinner'):
+            (source / 'libexec' / name).symlink_to(installer.HERE / 'libexec' / name)
+        with mock.patch.object(installer, 'HERE', source), mock.patch.object(installer.shutil, 'which', return_value=None):
+            (source / 'libexec/remote-play.so').write_bytes(b'shim')
+            installer.install_launcher(self.root, prefix, self.base)
+            self.assertFalse((prefix / 'libexec/remote-play.so').exists())
+            (source / 'libexec/remote-play-va.so').write_bytes(b'backend')
+            installer.install_launcher(self.root, prefix, self.base)
+            self.assertEqual((prefix / 'libexec/remote-play.so').read_bytes(), b'shim')
+            self.assertEqual((prefix / 'libexec/remote-play-va.so').read_bytes(), b'backend')
+
     def test_cli_refuses_incomplete_or_launcher_only_offline_options(self):
         for arguments in [['--manifest-sha256', self.pin], ['--offline-manifest', str(self.manifest)],
                           ['--offline-manifest', str(self.manifest), '--manifest-sha256', self.pin, '--launcher-only']]:

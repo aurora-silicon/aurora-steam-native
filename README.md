@@ -20,6 +20,41 @@ Proton, FEX, games) a 4 KiB userspace page size.
   browser on Zink (`MESA_LOADER_DRIVER_OVERRIDE=zink`, `GALLIUM_DRIVER=zink`,
   `LIBGL_KOPPER_DISABLE=true`); each can be overridden from the environment.
 
+## Remote Play on stateless video decoders
+
+The native ARM64 streaming client looks for a stateful V4L2 decoder. Apple AVD
+accepts parsed H.264 slices (`S264`). The optional [Remote Play adapter](remote-play/)
+uses the host FFmpeg H.264 decoder and VA-API driver to supply the missing parsing
+and reference management. The host needs H.264 High Profile VA-API decode and a
+working request driver. No guest libraries or Steam client files change.
+
+Build with a native C compiler, pkg-config and the development files for
+libavcodec, libavutil and libva. For a source install, run these before installing
+the launcher.
+
+    make -C remote-play
+    make -C remote-play install libexecdir="$PWD/libexec"
+
+Distributions should build for aarch64 and install both shared libraries beside
+`steam-native4k-launch-loop.sh` with `make -C remote-play install DESTDIR=… libexecdir=…`.
+Check that the distribution enables FFmpeg's native H.264 decoder with VA-API.
+An OpenH264-only build cannot use this path.
+
+The launcher preloads a small shim when both libraries and the streaming client
+are present. Only `steamrtarm64/streaming_client` gets an in-process decoder,
+at the last unused scan position (`/dev/video-dec99`). It requires a previous
+`S264` probe, no stateful H.264 result and a successful VA decoder configuration.
+No device node is created. The adapter implements the client's single-stream
+subset only. It accepts one H.264 access unit per MMAP buffer and copies decoded
+NV12 into linear DMA-BUFs for Vulkan. HEVC and AV1 are left alone.
+
+`make -C remote-play check` uses GBM headers and tests probe isolation and failure.
+`make -C remote-play check-va` adds a hardware run with FFmpeg, libx264 and a
+writable DRM render node. Only the stateless format probe is simulated.
+For a live check, stream from an x86 host, verify codec 4 in the host's allowed
+list and `Remote Play using VA-API H.264` in the client console, then confirm
+moving video, input and a second connection after disconnecting.
+
 ## Install
 
     ./install-steam-arm64.py
