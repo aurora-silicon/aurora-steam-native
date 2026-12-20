@@ -58,6 +58,30 @@ class OfflineInstallerTest(unittest.TestCase):
         for name in installer.NATIVE:
             self.assertTrue((self.root / name).stat().st_mode & 0o111)
 
+    def test_valve_shader_helpers_and_sibling_programs_get_0755(self):
+        helpers = ("fossilize_replay", "vulkandriverquery", "gldriverquery", "steam_monitor",
+                   "reaper", "gameoverlayui", "steamerrorreporter", "steamsysinfo",
+                   "streaming_client", "vgui_panel_zoo", "cefsimple")
+        with zipfile.ZipFile(self.archive, "a") as stream:
+            for name in (*helpers, "libVkLayer_steam_fossilize.so"):
+                info = zipfile.ZipInfo(f"steamrtarm64/{name}")
+                info.external_attr = 0o100666 << 16
+                stream.writestr(info, stream.read(installer.NATIVE[0]))
+        self.write_manifest()
+        self.offline()
+        runtime = self.root / "steamrtarm64"
+        for name in (*helpers, "steam", "steamwebhelper"):
+            self.assertEqual(stat.S_IMODE((runtime / name).stat().st_mode), 0o755, name)
+        self.assertFalse(os.access(runtime / "libVkLayer_steam_fossilize.so", os.X_OK))
+
+    def test_reject_wrong_arch_replay_helper_before_publishing(self):
+        with zipfile.ZipFile(self.archive, "a") as stream:
+            stream.writestr("steamrtarm64/fossilize_replay", b"\x7fELF" + b"\0" * 14 + b"\x3e\0")
+        self.write_manifest()
+        with self.assertRaisesRegex(SystemExit, "fossilize_replay is not an AArch64"):
+            self.offline()
+        self.assertFalse(self.root.exists())
+
     def test_extraction_uses_verified_snapshot_not_later_cache_changes(self):
         extract = installer.extract
         def replace_cache_then_extract(archive, out):
@@ -203,8 +227,11 @@ class OfflineInstallerTest(unittest.TestCase):
             (source / 'libexec/remote-play.so').write_bytes(b'shim')
             installer.install_launcher(self.root, prefix, self.base)
             self.assertFalse((prefix / 'libexec/remote-play.so').exists())
+            self.assertFalse((prefix / 'libexec/steam-shader-cache.so').exists())
+            (source / 'libexec/steam-shader-cache.so').write_bytes(b'cache')
             (source / 'libexec/remote-play-va.so').write_bytes(b'backend')
             installer.install_launcher(self.root, prefix, self.base)
+            self.assertEqual((prefix / 'libexec/steam-shader-cache.so').read_bytes(), b'cache')
             self.assertEqual((prefix / 'libexec/remote-play.so').read_bytes(), b'shim')
             self.assertEqual((prefix / 'libexec/remote-play-va.so').read_bytes(), b'backend')
 

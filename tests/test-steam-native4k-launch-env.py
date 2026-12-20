@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: MIT
 """The launch loop's process contract: open-file limit, FEX graphics provider, the exported
 userpages launcher and the host libpng preload."""
+import json
 import os
 from pathlib import Path
 import resource
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -15,11 +17,13 @@ LOOP = Path(__file__).parents[1] / "libexec/steam-native4k-launch-loop.sh"
 class LaunchEnvironment(unittest.TestCase):
     def run_loop(self, provider_exists=True, caller_provider=None, soft_nofile=None, launcher_from_path=False,
                  libpng=None, caller_preload=None, beta=None, extra_args=(), sdk64_present=False,
-                 fex_profilestats=None, extra_env=None, expect_rc=0, bridge=()):
+                 fex_profilestats=None, extra_env=None, expect_rc=0, bridge=(), runtime_files=()):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             steam = root / "steam/steamrtarm64/steam"
             steam.parent.mkdir(parents=True)
+            for name in runtime_files:
+                (steam.parent / name).touch(mode=0o755)
             loop = LOOP
             if bridge:
                 loop = root / LOOP.name
@@ -54,7 +58,9 @@ class LaunchEnvironment(unittest.TestCase):
             # The loop checks that the client is an AArch64 ELF with python3; the stand-in
             # client is a script, so a python3 on PATH records its preload and accepts it.
             tools = root / "tools"; tools.mkdir()
-            (tools / "python3").write_text("#!/bin/sh\necho \"check_preload=${LD_PRELOAD-<unset>}\" >> \"$REPORT\"\n")
+            (tools / "python3").write_text("#!/bin/sh\n"
+                                           f'if [ "$1" != -c ]; then exec "{sys.executable}" "$@"; fi\n'
+                                           "echo \"check_preload=${LD_PRELOAD-<unset>}\" >> \"$REPORT\"\n")
             (tools / "python3").chmod(0o755)
             # The stand-in userpages does not change the page size, so on a 16 KiB host the
             # loop's 4K check would fail: report 4096, as it reads under the real `userpages 4k`.
@@ -143,6 +149,64 @@ class LaunchEnvironment(unittest.TestCase):
     def test_incomplete_remote_play_pair_is_ignored(self):
         values, _, _, _ = self.run_loop(libpng="", bridge=("remote-play.so",))
         self.assertEqual(values["preload"], "<unset>")
+
+    def test_shader_cache_preload_is_last_and_client_only(self):
+        values, _, _, png = self.run_loop(
+            libpng="fake", caller_preload="/opt/other.so",
+            bridge=("remote-play.so", "remote-play-va.so", "steam-shader-cache.so"),
+            runtime_files=("fossilize_replay",))
+        lib = Path(png).parent
+        self.assertEqual(values["preload"], f"{png}:/opt/other.so:{lib}/remote-play.so:{lib}/steam-shader-cache.so")
+        self.assertEqual(values["launcher_preload"], "/opt/other.so")
+        self.assertEqual(values["check_preload"], "/opt/other.so")
+
+    def test_shader_cache_preload_needs_no_other_bridge(self):
+        values, _, _, _ = self.run_loop(libpng="", bridge=("steam-shader-cache.so",),
+                                        runtime_files=("fossilize_replay",))
+        self.assertTrue(values["preload"].endswith("/steam-shader-cache.so"))
+        self.assertNotIn(":", values["preload"])
+        for bridge, files in ((("steam-shader-cache.so",), ()), (("remote-play.so",), ("fossilize_replay",))):
+            values, _, _, _ = self.run_loop(libpng="", bridge=bridge, runtime_files=files)
+            self.assertEqual(values["preload"], "<unset>")
+
+    def test_arm64_fossilize_layer_uses_valve_entry_points_and_switches(self):
+        with tempfile.TemporaryDirectory() as data:
+            env = {"XDG_DATA_HOME": data}
+            layers = Path(data) / "vulkan/implicit_layer.d"
+            manifest = layers / "aurora-steamfossilize_arm64.json"
+            lib = "libVkLayer_steam_fossilize.so"
+            self.run_loop(extra_env=env)
+            self.assertFalse(manifest.exists())
+            _, provider, _, _ = self.run_loop(extra_env=env, runtime_files=(lib, "steamoverlayvulkanlayer.so"))
+            self.assertTrue((layers / "aurora-steamoverlay_arm64.json").is_file())
+            obj = json.loads(manifest.read_text())
+            self.assertEqual(obj["file_format_version"], "1.0.0")
+            layer = obj["layer"]
+            self.assertEqual(layer["name"], "VK_LAYER_VALVE_steam_fossilize_arm64")
+            self.assertEqual(layer["type"], "GLOBAL")
+            self.assertEqual(Path(layer["library_path"]), Path(provider).parents[1] / "steam/steamrtarm64" / lib)
+            self.assertEqual(layer["enable_environment"], {"ENABLE_VK_LAYER_VALVE_steam_fossilize_1": "1"})
+            self.assertEqual(layer["disable_environment"], {"DISABLE_VK_LAYER_VALVE_steam_fossilize_1": "1"})
+            self.assertEqual(layer["functions"], {
+                "vkGetInstanceProcAddr": "VK_LAYER_fossilize_GetInstanceProcAddr",
+                "vkGetDeviceProcAddr": "VK_LAYER_fossilize_GetDeviceProcAddr",
+            })
+            vendor = layers / "steamfossilize_arm64.json"
+            vendor.write_text("preserve")
+            self.run_loop(extra_env=env, runtime_files=(lib,))
+            self.assertEqual(vendor.read_text(), "preserve")
+            self.assertFalse(manifest.exists())
+
+    def test_fossilize_layer_works_alone_and_tracks_client_changes(self):
+        with tempfile.TemporaryDirectory() as data:
+            env = {"XDG_DATA_HOME": data}
+            manifest = Path(data) / "vulkan/implicit_layer.d/aurora-steamfossilize_arm64.json"
+            for _ in range(2):
+                _, provider, _, _ = self.run_loop(extra_env=env, runtime_files=("libVkLayer_steam_fossilize.so",))
+                path = json.loads(manifest.read_text())["layer"]["library_path"]
+                self.assertEqual(Path(path).parents[2], Path(provider).parents[1])
+            self.run_loop(extra_env=env)
+            self.assertFalse(manifest.exists())
 
     def test_host_libpng_is_preloaded(self):
         # The client's exported private libpng must not mix with the host copy SDL3_image loads.

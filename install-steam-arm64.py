@@ -27,6 +27,13 @@ from pathlib import Path, PurePosixPath
 CDN = 'https://client-update.steamstatic.com/'
 MANIFEST = 'steam_client_linuxarm64'
 NATIVE = ['steamrtarm64/steam', 'steamrtarm64/steamclient.so', 'steamrtarm64/steamwebhelper']
+# Valve stores the native programs as 0666, including the driver queries
+# and replay worker. Keep optional helpers separate from the required set.
+NATIVE_HELPERS = (
+    'cefsimple', 'fossilize_replay', 'gameoverlayui', 'gldriverquery', 'reaper',
+    'steam_monitor', 'steamerrorreporter', 'steamsysinfo', 'streaming_client',
+    'vgui_panel_zoo', 'vulkandriverquery',
+)
 HERE = Path(__file__).resolve().parent
 
 
@@ -305,12 +312,16 @@ def unpack_client(root, manifest, archives, *, manifest_name=MANIFEST, beta=None
     for entry, archive in archives:
         print('verified', entry['package'], flush=True)
         extract(archive, partial)
-    for name in NATIVE:
+    helpers = [f'steamrtarm64/{name}' for name in NATIVE_HELPERS]
+    for name in NATIVE + helpers:
         path = partial / name
-        head = path.read_bytes()[:20]
+        if name in helpers and (path.is_symlink() or not path.is_file()):
+            continue
+        with path.open("rb") as stream:
+            head = stream.read(20)
         if len(head) < 20 or head[:4] != b'\x7fELF' or struct.unpack_from('<H', head, 18)[0] != 183:
             sys.exit(f'{name} is not an AArch64 ELF executable')
-        path.chmod(path.stat().st_mode | 0o111)
+        path.chmod(0o755)
     (partial / 'package').mkdir(exist_ok=True)
     if beta:
         (partial / 'package/beta').write_text(beta)
@@ -337,6 +348,9 @@ def install_launcher(root, prefix, home):
     if all((HERE / path).is_file() for path in bridge):
         for path in bridge:
             install_file(HERE / path, prefix / path, 0o755)
+    adapter = Path('libexec/steam-shader-cache.so')
+    if (HERE / adapter).is_file():
+        install_file(HERE / adapter, prefix / adapter, 0o755)
     apps = prefix / 'share/applications'
     # Desktop sessions do not always have ~/.local/bin on PATH: use the absolute path.
     wrapper = str((prefix / 'bin/steam-native4k').absolute())
