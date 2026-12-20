@@ -20,6 +20,48 @@ Proton, FEX, games) a 4 KiB userspace page size.
   browser on Zink (`MESA_LOADER_DRIVER_OVERRIDE=zink`, `GALLIUM_DRIVER=zink`,
   `LIBGL_KOPPER_DISABLE=true`); each can be overridden from the environment.
 
+## Vulkan shader pre-caching
+
+Valve ships native ARM64 driver queries, a Fossilize replay worker and a
+pipeline capture layer. Steam looks for particular renderer names under
+`mesa_shader_cache_sf` and can skip Borealis directories such as `HK_G17P_`.
+Build the client compatibility library with a native C compiler before
+installing or refreshing the launcher.
+
+    make -C shader-cache check
+    make -C shader-cache install libexecdir="$PWD/libexec"
+
+Distribution packages should build for aarch64 and run
+`make -C shader-cache install DESTDIR=… libexecdir=…` with the directory
+containing `steam-native4k-launch-loop.sh`. The library is independent of
+Remote Play. Installations without it keep the original client lookup.
+
+The library extends the `Turnip` directory test in `steamclient.so` inside
+`steamrtarm64/steam`. It leaves the renderer name, Vulkan IDs and cache
+paths intact and removes itself from `LD_PRELOAD` before Steam starts
+children. Remove `steam-shader-cache.so` beside the launch loop and restart
+Steam to restore the original lookup.
+
+The launcher registers the ARM64 capture layer when the library exists
+and Steam has not supplied its own manifest. Steam controls activation
+through `ENABLE_VK_LAYER_VALVE_steam_fossilize_1`. The optional
+[`aurora-fex-vk` wrapper](docs/fex-vulkan-thunks.md) still disables capture
+for thunked x86 games by default. Native ARM64 Proton inherits the switch.
+
+To check an existing client after enabling shader pre-caching and background
+processing in Steam Downloads, run the following during a game update or
+launch. Fresh installations restore executable modes on the native helpers.
+
+    root=${AURORA_STEAM_ROOT:-$HOME/.steam/root}
+    stat -c '%a %n' "$root"/steamrtarm64/{vulkandriverquery,gldriverquery,fossilize_replay}
+    grep -Ei 'Detected 64-bit Mesa Vulkan driver|VulkanPipelines|fossilize_replay|FOZ|bucket' \
+        "$root/logs/shader_log.txt" | tail -60
+
+Look for the active 64-bit Mesa Vulkan driver, a game bucket, replay
+completion and cache reuse on the next launch. A directory on disk alone
+does not establish any of those. Steam controls which games and compatibility
+tools receive pipeline downloads.
+
 ## Remote Play on stateless video decoders
 
 The native ARM64 streaming client looks for a stateful V4L2 decoder. Apple AVD

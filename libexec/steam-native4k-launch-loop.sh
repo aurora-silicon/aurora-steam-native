@@ -81,6 +81,13 @@ if [[ "$aurora_libexec" != *[[:space:]:]* ]] && [ -x "$AURORA_STEAM_ROOT/steamrt
  aurora_preload=${AURORA_STEAM_CLIENT_PRELOAD:-${LD_PRELOAD:-}}
  export AURORA_STEAM_CLIENT_PRELOAD="${aurora_preload:+$aurora_preload:}$aurora_libexec/remote-play.so"
 fi
+# Keep the cache adapter last. It removes its own entry before the client
+# starts any child processes, leaving the existing preloads in order.
+if [[ "$aurora_libexec" != *[[:space:]:]* ]] && [ -f "$AURORA_STEAM_ROOT/steamrtarm64/fossilize_replay" ] &&
+   [ -r "$aurora_libexec/steam-shader-cache.so" ]; then
+ aurora_preload=${AURORA_STEAM_CLIENT_PRELOAD:-${LD_PRELOAD:-}}
+ export AURORA_STEAM_CLIENT_PRELOAD="${aurora_preload:+$aurora_preload:}$aurora_libexec/steam-shader-cache.so"
+fi
 # The session can retain an older deprecated ICD override after the Steam
 # wrapper selects a newer prefix. Keep one source of Vulkan driver selection
 # for Steam and every runtime child; older loaders use their default catalog.
@@ -167,6 +174,42 @@ exec "$AURORA_USERPAGES_LAUNCHER" 4k /bin/bash -c '
 }
 AURORA_LAYER_EOF
    mv -f -- "$aurora_layers/aurora-steamoverlay_arm64.json.tmp" "$aurora_layers/aurora-steamoverlay_arm64.json"
+  fi
+  # The native capture library has private entry point names. Defer to
+  # Steam if it registers the ARM64 layer itself after a client update.
+  aurora_capture="$AURORA_STEAM_ROOT/steamrtarm64/libVkLayer_steam_fossilize.so"
+  aurora_manifest="$aurora_layers/aurora-steamfossilize_arm64.json"
+  if [ -f "$aurora_capture" ] && [ -r "$aurora_capture" ] && [ ! -e "$aurora_layers/steamfossilize_arm64.json" ]; then
+   if ! python3 -I - "$aurora_capture" "$aurora_manifest" <<\AURORA_FOSSILIZE_EOF
+import json, os, sys, tempfile
+from pathlib import Path
+
+library, manifest = map(Path, sys.argv[1:])
+layer = {
+    "name": "VK_LAYER_VALVE_steam_fossilize_arm64",
+    "type": "GLOBAL",
+    "library_path": str(library),
+    "api_version": "1.3.207",
+    "implementation_version": "1",
+    "description": "Steam Pipeline Caching Layer",
+    "disable_environment": {"DISABLE_VK_LAYER_VALVE_steam_fossilize_1": "1"},
+    "enable_environment": {"ENABLE_VK_LAYER_VALVE_steam_fossilize_1": "1"},
+    "functions": {
+        "vkGetInstanceProcAddr": "VK_LAYER_fossilize_GetInstanceProcAddr",
+        "vkGetDeviceProcAddr": "VK_LAYER_fossilize_GetDeviceProcAddr",
+    },
+}
+manifest.parent.mkdir(parents=True, exist_ok=True)
+with tempfile.TemporaryDirectory(dir=manifest.parent) as directory:
+    tmp = Path(directory) / manifest.name
+    tmp.write_text(json.dumps({"file_format_version": "1.0.0", "layer": layer}, indent=2) + "\n")
+    os.replace(tmp, manifest)
+AURORA_FOSSILIZE_EOF
+   then
+    echo "Warning: cannot register the ARM64 Steam pipeline caching layer" >&2
+   fi
+  elif [ -f "$aurora_manifest" ]; then
+   rm -f -- "$aurora_manifest" || echo "Warning: cannot remove stale $aurora_manifest" >&2
   fi
   printf "Aurora native Steam parent_pid=%s pages=4096 requested_restarts=%s\n" "$$" "$AURORA_RESTARTS" >&2
   sha256sum "$AURORA_NATIVE_BINARY" >&2
