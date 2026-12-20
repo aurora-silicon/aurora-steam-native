@@ -1,5 +1,5 @@
 diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
-index 9daa9e2..e8c6dd1 100644
+index 9daa9e2..738ea95 100644
 --- a/libs/vkd3d/command.c
 +++ b/libs/vkd3d/command.c
 @@ -2471,7 +2471,8 @@ static void d3d12_command_list_begin_new_sequence(struct d3d12_command_list *lis
@@ -34,7 +34,7 @@ index 9daa9e2..e8c6dd1 100644
      for (i = 0; i < allocator->buffer_view_count; ++i)
      {
          VK_CALL(vkDestroyBufferView(device->vk_device, allocator->buffer_views[i], NULL));
-@@ -7936,6 +7946,907 @@ static void d3d12_command_list_update_inline_redzone(struct d3d12_command_list *
+@@ -7936,6 +7946,918 @@ static void d3d12_command_list_update_inline_redzone(struct d3d12_command_list *
      bindings->dirty_flags &= ~VKD3D_PIPELINE_DIRTY_INLINE_REDZONE;
  }
  
@@ -87,12 +87,16 @@ index 9daa9e2..e8c6dd1 100644
 +        case UINT64_C(0xa28da89c77c8ef5e):
 +        case UINT64_C(0xa3e448c45519e621):
 +        case UINT64_C(0xa537dceb7bfa034e):
++        case UINT64_C(0xa7286e43392e197e):
 +        case UINT64_C(0xa75b72d09a87e1e5):
 +        case UINT64_C(0xa8a05beb5a418210):
++        case UINT64_C(0xb771380d98790b0d):
 +        case UINT64_C(0xb83ed06230f064bf):
++        case UINT64_C(0xbb606d22b8cd015d):
 +        case UINT64_C(0xbdf9be90015a3c32):
 +        case UINT64_C(0xc358615f55bfd51f):
 +        case UINT64_C(0xc576b50ed6cf5cde):
++        case UINT64_C(0xcaa4f3d52fe0bd80):
 +        case UINT64_C(0xcf46d1d9e758179e):
 +        case UINT64_C(0xd211d0cab1c3041b):
 +        case UINT64_C(0xd59522db116ea302):
@@ -106,6 +110,8 @@ index 9daa9e2..e8c6dd1 100644
 +        case UINT64_C(0xf0cf5f3b15f25857):
 +        case UINT64_C(0xf19896ba64fad837):
 +        case UINT64_C(0xf4f9bd9626228738):
++        case UINT64_C(0xf5da6ffe1137c61e):
++        case UINT64_C(0xf75eec969314bb38):
 +        case UINT64_C(0xf8370943d72a38a9):
 +        case UINT64_C(0xfa8b448876a69753):
 +        case UINT64_C(0xfa90345e376605fe):
@@ -811,10 +817,15 @@ index 9daa9e2..e8c6dd1 100644
 +        cp_view_enable(l, false);
 +        return;
 +    }
++    /* A shadow reads the upload through a private Vulkan uniform descriptor.
++     * The application's CBV stays on the public, D3D12-aligned destination.
++     * Preserve the stricter alignment for the separate HDR path. */
 +    if ((!first && !v->cut) || v->page || v->hdr_done || bytes != 864 || off || dst->desc.Width != 1024 ||
 +        l->type != D3D12_COMMAND_LIST_TYPE_DIRECT || src->heap_properties.Type != D3D12_HEAP_TYPE_UPLOAD ||
 +        dst->heap_properties.Type != D3D12_HEAP_TYPE_DEFAULT || src->desc.Flags || dst->desc.Flags || !src->res.va ||
-+        !dst->res.va || (src->res.va + from) % 256 || src->desc.Width < 1024 || from > src->desc.Width - 1024 ||
++        !dst->res.va || src->desc.Width < 1024 || from > src->desc.Width - 1024 ||
++        ((src->res.va + from) & ((first ? l->device->device_info.properties2.properties.limits.minUniformBufferOffsetAlignment
++                                        : D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT) - 1)) ||
 +        !d3d12_device_uses_descriptor_buffers(l->device) || d3d12_device_use_embedded_mutable_descriptors(l->device))
 +        return;
 +    /* Preserve every pre-copy command, including start timestamps. Only
@@ -942,7 +953,7 @@ index 9daa9e2..e8c6dd1 100644
  static void d3d12_command_list_update_descriptor_table_offsets(struct d3d12_command_list *list,
          struct vkd3d_pipeline_bindings *bindings, VkPipelineLayout layout, VkShaderStageFlags push_stages)
  {
-@@ -7953,7 +8864,8 @@ static void d3d12_command_list_update_descriptor_table_offsets(struct d3d12_comm
+@@ -7953,7 +8875,8 @@ static void d3d12_command_list_update_descriptor_table_offsets(struct d3d12_comm
      {
          root_parameter_index = vkd3d_bitmask_iter64(&descriptor_table_mask);
          table = root_signature_get_descriptor_table(root_signature, root_parameter_index);
@@ -952,7 +963,7 @@ index 9daa9e2..e8c6dd1 100644
  
  #ifdef VKD3D_ENABLE_BREADCRUMBS
          if (root_signature->descriptor_table_mask_sampler & (1ull << root_parameter_index))
-@@ -8286,7 +9198,7 @@ static void d3d12_command_list_fetch_root_parameter_uniform_block_data(struct d3
+@@ -8286,7 +9209,7 @@ static void d3d12_command_list_fetch_root_parameter_uniform_block_data(struct d3
          root_parameter_index = vkd3d_bitmask_iter64(&descriptor_table_mask);
          table = root_signature_get_descriptor_table(root_signature, root_parameter_index);
          dst_data->root_constants[first_table_offset + table->table_index] =
@@ -961,7 +972,7 @@ index 9daa9e2..e8c6dd1 100644
      }
  }
  
-@@ -9491,6 +10403,14 @@ static bool d3d12_command_list_emit_predicated_command(struct d3d12_command_list
+@@ -9491,6 +10414,14 @@ static bool d3d12_command_list_emit_predicated_command(struct d3d12_command_list
      return true;
  }
  
@@ -976,7 +987,7 @@ index 9daa9e2..e8c6dd1 100644
  static void STDMETHODCALLTYPE d3d12_command_list_DrawInstanced(d3d12_command_list_iface *iface,
          UINT vertex_count_per_instance, UINT instance_count, UINT start_vertex_location,
          UINT start_instance_location)
-@@ -9499,6 +10419,11 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawInstanced(d3d12_command_lis
+@@ -9499,6 +10430,11 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawInstanced(d3d12_command_lis
      const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
      struct vkd3d_scratch_allocation scratch;
  
@@ -988,7 +999,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, vertex_count_per_instance %u, instance_count %u, "
              "start_vertex_location %u, start_instance_location %u.\n",
              iface, vertex_count_per_instance, instance_count,
-@@ -9568,6 +10493,10 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawIndexedInstanced(d3d12_comm
+@@ -9568,6 +10504,10 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawIndexedInstanced(d3d12_comm
      const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
      struct vkd3d_scratch_allocation scratch;
  
@@ -999,7 +1010,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, index_count_per_instance %u, instance_count %u, start_vertex_location %u, "
              "base_vertex_location %d, start_instance_location %u.\n",
              iface, index_count_per_instance, instance_count, start_vertex_location,
-@@ -9743,6 +10672,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_Dispatch(d3d12_command_list_ifa
+@@ -9743,6 +10683,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_Dispatch(d3d12_command_list_ifa
      struct vkd3d_scratch_allocation scratch;
      const VkPhysicalDeviceLimits *limits;
  
@@ -1007,7 +1018,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, x %u, y %u, z %u.\n", iface, x, y, z);
  
      d3d12_command_list_check_render_pass_validation(list, "Dispatch called within a render pass.\n", true);
-@@ -9832,6 +10762,15 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyBufferRegion(d3d12_command_
+@@ -9832,6 +10773,15 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyBufferRegion(d3d12_command_
      src_resource = impl_from_ID3D12Resource(src);
      assert(d3d12_resource_is_buffer(src_resource));
  
@@ -1023,7 +1034,7 @@ index 9daa9e2..e8c6dd1 100644
      d3d12_command_list_track_resource_usage(list, dst_resource, true);
      d3d12_command_list_track_resource_usage(list, src_resource, true);
      if (is_cpu_accessible_heap(&dst_resource->heap_properties))
-@@ -11569,6 +12508,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTextureRegion(d3d12_command
+@@ -11569,6 +12519,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTextureRegion(d3d12_command
      bool alias;
      size_t i;
  
@@ -1031,7 +1042,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, dst %p, dst_x %u, dst_y %u, dst_z %u, src %p, src_box %p.\n",
              iface, dst, dst_x, dst_y, dst_z, src, src_box);
  
-@@ -11698,6 +12638,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(d3d12_command_list
+@@ -11698,6 +12649,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(d3d12_command_list
      unsigned int plane_count;
      unsigned int i, j;
  
@@ -1039,7 +1050,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, dst_resource %p, src_resource %p.\n", iface, dst, src);
  
      d3d12_command_list_check_render_pass_validation(list, "CopyResource called within a render pass.\n", true);
-@@ -12191,6 +13132,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTiles(d3d12_command_list_if
+@@ -12191,6 +13143,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTiles(d3d12_command_list_if
      bool copy_to_buffer;
      unsigned int i;
  
@@ -1047,7 +1058,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, tiled_resource %p, region_coord %p, region_size %p, "
              "buffer %p, buffer_offset %#"PRIx64", flags %#x.\n",
              iface, tiled_resource, region_coord, region_size,
-@@ -13288,6 +14230,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveSubresource(d3d12_comman
+@@ -13288,6 +14241,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveSubresource(d3d12_comman
      struct d3d12_resource *dst_resource, *src_resource;
      VkImageResolve2 vk_image_resolve;
  
@@ -1055,7 +1066,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, dst_resource %p, dst_sub_resource_idx %u, src_resource %p, src_sub_resource_idx %u, "
              "format %#x.\n", iface, dst, dst_sub_resource_idx, src, src_sub_resource_idx, format);
  
-@@ -14490,6 +15433,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
+@@ -14490,6 +15444,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
      /* Ignore enhanced barriers. They are much harder to reason about due to the transient nature of Vulkan-style
       * barriers. This is more or less just a workaround too for terribly written games,
       * so keep it as simple as it can be for now. */
@@ -1065,7 +1076,7 @@ index 9daa9e2..e8c6dd1 100644
      if (d3d12_command_list_check_resource_barrier_trivial_copy_resource(list, barrier_count, barriers))
          return;
  
-@@ -14807,6 +15753,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
+@@ -14807,6 +15764,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
  
      d3d12_command_list_barrier_batch_end(list, &batch);
  
@@ -1073,7 +1084,7 @@ index 9daa9e2..e8c6dd1 100644
      /* Vulkan doesn't support split barriers. */
      if (have_split_barriers)
          WARN("Issuing split barrier(s) on D3D12_RESOURCE_BARRIER_FLAG_END_ONLY.\n");
-@@ -14821,6 +15768,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteBundle(d3d12_command_lis
+@@ -14821,6 +15779,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteBundle(d3d12_command_lis
  {
      struct d3d12_bundle *bundle;
  
@@ -1081,7 +1092,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, command_list %p.\n", iface, command_list);
  
      if (!(bundle = d3d12_bundle_from_iface(command_list)))
-@@ -15646,6 +16594,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SOSetTargets(d3d12_command_list
+@@ -15646,6 +16605,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SOSetTargets(d3d12_command_list
      const struct vkd3d_unique_resource *resource;
      unsigned int i;
  
@@ -1089,7 +1100,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, start_slot %u, view_count %u, views %p.\n", iface, start_slot, view_count, views);
  
      d3d12_command_list_flush_dgc_batch(list);
-@@ -16165,6 +17114,10 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearDepthStencilView(d3d12_com
+@@ -16165,6 +17125,10 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearDepthStencilView(d3d12_com
      const struct d3d12_rtv_desc *dsv_desc = d3d12_rtv_desc_from_cpu_handle(dsv);
      VkImageAspectFlags clear_aspects = 0;
  
@@ -1100,7 +1111,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, dsv %zx, flags %#x, depth %.8e, stencil 0x%02x, rect_count %u, rects %p.\n",
              iface, dsv.ptr, flags, depth, stencil, rect_count, rects);
  
-@@ -16299,6 +17252,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearRenderTargetView(d3d12_com
+@@ -16299,6 +17263,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearRenderTargetView(d3d12_com
      VkClearValue clear_value;
      int i;
  
@@ -1110,7 +1121,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, rtv %zx, color %p, rect_count %u, rects %p.\n",
              iface, rtv.ptr, color, rect_count, rects);
  
-@@ -17494,6 +18450,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearUnorderedAccessViewUint(d3
+@@ -17494,6 +18461,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearUnorderedAccessViewUint(d3
      struct vkd3d_clear_uav_info args;
      VkClearColorValue color;
  
@@ -1118,7 +1129,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, gpu_handle %#"PRIx64", cpu_handle %zx, resource %p, values %p, rect_count %u, rects %p.\n",
              iface, gpu_handle.ptr, cpu_handle.ptr, resource, values, rect_count, rects);
  
-@@ -17661,6 +18618,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearUnorderedAccessViewFloat(d
+@@ -17661,6 +18629,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearUnorderedAccessViewFloat(d
      struct vkd3d_clear_uav_info args;
      VkClearColorValue color;
  
@@ -1126,7 +1137,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, gpu_handle %#"PRIx64", cpu_handle %zx, resource %p, values %p, rect_count %u, rects %p.\n",
              iface, gpu_handle.ptr, cpu_handle.ptr, resource, values, rect_count, rects);
  
-@@ -17812,6 +18770,14 @@ static void STDMETHODCALLTYPE d3d12_command_list_DiscardResource(d3d12_command_l
+@@ -17812,6 +18781,14 @@ static void STDMETHODCALLTYPE d3d12_command_list_DiscardResource(d3d12_command_l
      D3D12_RECT full_rect;
      bool full_discard;
  
@@ -1141,7 +1152,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, resource %p, region %p.\n", iface, resource, region);
  
      d3d12_command_list_check_render_pass_validation(list, "DiscardResource called within a render pass.\n", true);
-@@ -18160,6 +19126,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_BeginQuery(d3d12_command_list_i
+@@ -18160,6 +19137,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_BeginQuery(d3d12_command_list_i
      const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
      VkQueryControlFlags flags = d3d12_query_type_get_vk_flags(type);
  
@@ -1149,7 +1160,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, heap %p, type %#x, index %u.\n", iface, heap, type, index);
  
      if (!d3d12_query_type_is_scoped(type))
-@@ -18211,6 +19178,11 @@ static void STDMETHODCALLTYPE d3d12_command_list_EndQuery(d3d12_command_list_ifa
+@@ -18211,6 +19189,11 @@ static void STDMETHODCALLTYPE d3d12_command_list_EndQuery(d3d12_command_list_ifa
      struct d3d12_query_heap *query_heap = impl_from_ID3D12QueryHeap(heap);
      const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
  
@@ -1161,7 +1172,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, heap %p, type %#x, index %u.\n", iface, heap, type, index);
  
      d3d12_command_list_flush_dgc_batch(list);
-@@ -18319,6 +19291,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveQueryData(d3d12_command_
+@@ -18319,6 +19302,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveQueryData(d3d12_command_
      size_t stride = d3d12_query_heap_type_get_data_size(query_heap->desc.Type);
      struct vkd3d_query_resolve_entry entry;
  
@@ -1169,7 +1180,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, heap %p, type %#x, start_index %u, query_count %u, "
              "dst_buffer %p, aligned_dst_buffer_offset %#"PRIx64".\n",
              iface, heap, type, start_index, query_count,
-@@ -18400,6 +19373,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetPredication(d3d12_command_li
+@@ -18400,6 +19384,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetPredication(d3d12_command_li
      VkMemoryBarrier2 vk_barrier;
      VkDependencyInfo dep_info;
  
@@ -1177,7 +1188,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, buffer %p, aligned_buffer_offset %#"PRIx64", operation %#x.\n",
              iface, buffer, aligned_buffer_offset, operation);
  
-@@ -19296,6 +20270,19 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
+@@ -19296,6 +20281,19 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
      uint32_t unrolled_stride;
      unsigned int i;
  
@@ -1197,7 +1208,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, command_signature %p, max_command_count %u, arg_buffer %p, "
              "arg_buffer_offset %#"PRIx64", count_buffer %p, count_buffer_offset %#"PRIx64".\n",
              iface, command_signature, max_command_count, arg_buffer, arg_buffer_offset,
-@@ -19552,6 +20539,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_AtomicCopyBufferUINT(d3d12_comm
+@@ -19552,6 +20550,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_AtomicCopyBufferUINT(d3d12_comm
          UINT dependent_resource_count, ID3D12Resource * const *dependent_resources,
          const D3D12_SUBRESOURCE_RANGE_UINT64 *dependent_sub_resource_ranges)
  {
@@ -1205,7 +1216,7 @@ index 9daa9e2..e8c6dd1 100644
      FIXME("iface %p, dst_resource %p, dst_offset %#"PRIx64", src_resource %p, "
              "src_offset %#"PRIx64", dependent_resource_count %u, "
              "dependent_resources %p, dependent_sub_resource_ranges %p stub!\n",
-@@ -19565,6 +20553,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_AtomicCopyBufferUINT64(d3d12_co
+@@ -19565,6 +20564,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_AtomicCopyBufferUINT64(d3d12_co
          UINT dependent_resource_count, ID3D12Resource * const *dependent_resources,
          const D3D12_SUBRESOURCE_RANGE_UINT64 *dependent_sub_resource_ranges)
  {
@@ -1213,7 +1224,7 @@ index 9daa9e2..e8c6dd1 100644
      FIXME("iface %p, dst_resource %p, dst_offset %#"PRIx64", src_resource %p, "
              "src_offset %#"PRIx64", dependent_resource_count %u, "
              "dependent_resources %p, dependent_sub_resource_ranges %p stub!\n",
-@@ -20497,6 +21486,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveSubresourceRegion(d3d12_
+@@ -20497,6 +21497,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveSubresourceRegion(d3d12_
      VkOffset3D dst_offset;
      VkExtent3D extent;
  
@@ -1221,7 +1232,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, dst_resource %p, dst_sub_resource_idx %u, "
              "dst_x %u, dst_y %u, src_resource %p, src_sub_resource_idx %u, "
              "src_rect %p, format %#x, mode %#x!\n",
-@@ -20711,6 +21701,19 @@ static void STDMETHODCALLTYPE d3d12_command_list_WriteBufferImmediate(d3d12_comm
+@@ -20711,6 +21712,19 @@ static void STDMETHODCALLTYPE d3d12_command_list_WriteBufferImmediate(d3d12_comm
      size_t batch_entry;
      unsigned int i;
  
@@ -1241,7 +1252,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, count %u, parameters %p, modes %p.\n", iface, count, parameters, modes);
  
      /* Always flush WBI batch if we're outside a render pass instance, since
-@@ -21407,6 +22410,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_BeginRenderPass(d3d12_command_l
+@@ -21407,6 +22421,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_BeginRenderPass(d3d12_command_l
      VkFormat prev_dsv_format;
      unsigned int i, rt_index;
  
@@ -1249,7 +1260,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, rt_count %u, render_targets %p, depth_stencil %p, flags %#x.\n",
              iface, rt_count, render_targets, depth_stencil, flags);
  
-@@ -21746,6 +22750,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_InitializeMetaCommand(d3d12_com
+@@ -21746,6 +22761,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_InitializeMetaCommand(d3d12_com
      struct d3d12_meta_command *meta_command_object = impl_from_ID3D12MetaCommand(meta_command);
      struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
  
@@ -1257,7 +1268,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, meta_command %p, parameter_data %p, parameter_size %zu.\n",
              iface, meta_command, parameter_data, parameter_size);
  
-@@ -21768,6 +22773,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteMetaCommand(d3d12_comman
+@@ -21768,6 +22784,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteMetaCommand(d3d12_comman
      struct d3d12_meta_command *meta_command_object = impl_from_ID3D12MetaCommand(meta_command);
      struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
  
@@ -1265,7 +1276,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, meta_command %p, parameter_data %p, parameter_size %zu.\n",
              iface, meta_command, parameter_data, parameter_size);
  
-@@ -22431,6 +23437,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_BuildRaytracingAccelerationStru
+@@ -22431,6 +23448,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_BuildRaytracingAccelerationStru
      struct d3d12_rtas_batch_state *rtas_batch = &list->rtas_batch;
      bool assume_hazard;
  
@@ -1273,7 +1284,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, desc %p, num_postbuild_info_descs %u, postbuild_info_descs %p\n",
              iface, desc, num_postbuild_info_descs, postbuild_info_descs);
  
-@@ -22496,6 +23503,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_EmitRaytracingAccelerationStruc
+@@ -22496,6 +23514,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_EmitRaytracingAccelerationStruc
      struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
      uint32_t i;
  
@@ -1281,7 +1292,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, desc %p, num_acceleration_structures %u, src_data %p\n",
              iface, desc, num_acceleration_structures, src_data);
  
-@@ -22538,6 +23546,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyRaytracingAccelerationStruc
+@@ -22538,6 +23557,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyRaytracingAccelerationStruc
      VkAccelerationStructureKHR src_as;
      enum vkd3d_rtas_kind rtas_kind;
  
@@ -1289,7 +1300,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, dst_data %#"PRIx64", src_data %#"PRIx64", mode %u\n",
            iface, dst_data, src_data, mode);
  
-@@ -22596,6 +23605,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetPipelineState1(d3d12_command
+@@ -22596,6 +23616,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetPipelineState1(d3d12_command
  {
      struct d3d12_rt_state_object *state = rt_impl_from_ID3D12StateObject(state_object);
      struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
@@ -1297,7 +1308,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, state_object %p\n", iface, state_object);
  
      if (list->rt_state == state)
-@@ -22657,6 +23667,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_DispatchRays(d3d12_command_list
+@@ -22657,6 +23678,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_DispatchRays(d3d12_command_list
      VkStridedDeviceAddressRegionKHR hit_table;
      uint64_t width_times_height;
  
@@ -1305,7 +1316,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, desc %p\n", iface, desc);
  
      d3d12_command_list_check_render_pass_validation(list, "DispatchRays called within a render pass.\n", true);
-@@ -22837,6 +23848,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_DispatchMesh(d3d12_command_list
+@@ -22837,6 +23859,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_DispatchMesh(d3d12_command_list
      const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
      struct vkd3d_scratch_allocation scratch;
  
@@ -1313,7 +1324,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, x %u, y %u, z %u.\n", iface, x, y, z);
  
      d3d12_command_list_flush_dgc_batch(list);
-@@ -23524,6 +24536,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_Barrier(d3d12_command_list_ifac
+@@ -23524,6 +24547,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_Barrier(d3d12_command_list_ifac
      const D3D12_BARRIER_GROUP *group;
      unsigned int i, num_barriers;
  
@@ -1321,7 +1332,7 @@ index 9daa9e2..e8c6dd1 100644
      TRACE("iface %p, NumBarrierGroups %u, D3D12_BARRIER_GROUP %p\n",
              iface, NumBarrierGroups, pBarrierGroups);
  
-@@ -23806,6 +24819,20 @@ static struct d3d12_command_list *unsafe_impl_from_ID3D12CommandList(ID3D12Comma
+@@ -23806,6 +24830,20 @@ static struct d3d12_command_list *unsafe_impl_from_ID3D12CommandList(ID3D12Comma
      return CONTAINING_RECORD(iface, struct d3d12_command_list, ID3D12GraphicsCommandList_iface);
  }
  
@@ -1342,7 +1353,7 @@ index 9daa9e2..e8c6dd1 100644
  extern CONST_VTBL struct ID3D12GraphicsCommandListExt2Vtbl d3d12_command_list_vkd3d_ext_vtbl;
  
  static void d3d12_command_list_init_attachment_info(VkRenderingAttachmentInfo *attachment_info)
-@@ -24602,6 +25629,7 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
+@@ -24602,6 +25640,7 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
      uint32_t *cmd_cost;
      const struct vkd3d_render_pass_key *rp_active_key = NULL;
      uint32_t rp_prev_entry = UINT32_MAX;
@@ -1350,7 +1361,7 @@ index 9daa9e2..e8c6dd1 100644
      uint8_t *cmd_continues = NULL;
      unsigned int iter;
      unsigned int i;
-@@ -24793,6 +25821,12 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
+@@ -24793,6 +25832,12 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
          num_transitions += cmd_list->init_transitions_count;
  
          allocators[i] = cmd_list->submit_allocator;
@@ -1363,7 +1374,7 @@ index 9daa9e2..e8c6dd1 100644
  
          /* If we cannot hoist, we need to break suspend-resume :'( */
          if (hazard_query_resets && cmd_list->cmd.vk_query_reset_commands)
-@@ -24857,6 +25891,12 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
+@@ -24857,6 +25902,12 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
                  buffer->commandBuffer = cmd_list->cmd.suspend_resume.resume.vk_fixup_cmd_buffer;
              }
  
@@ -1376,7 +1387,7 @@ index 9daa9e2..e8c6dd1 100644
              cmd_cost[cmd_submit_count] = cmd_list->cmd.iterations[iter].estimated_cost;
  
              /* The list's only command buffer begins by continuing the render
-@@ -24896,6 +25936,10 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
+@@ -24896,6 +25947,10 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
              buffer->deviceMask = cmd_list->cmd.iterations[iter].fallback ? VKD3D_COMMAND_BUFFER_SUBMIT_INFO_DEVICE_MASK_FALLBACK_QUEUE : 0;
          }
  
