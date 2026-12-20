@@ -125,8 +125,16 @@ exec "$AURORA_USERPAGES_LAUNCHER" 4k /bin/bash -c '
   # The native entry does not make the links and an update removes them, so redo them before each start.
   for aurora_link in bin32:ubuntu12_32 bin64:ubuntu12_64; do
    aurora_target="$AURORA_STEAM_ROOT/${aurora_link#*:}"
-   if [ -d "$aurora_target" ]; then
-    ln -sfn -- "$aurora_target" "$HOME/.steam/${aurora_link%%:*}"
+   [ -d "$aurora_target" ] || continue
+   aurora_alias="$HOME/.steam/${aurora_link%%:*}"
+   if [ -L "$aurora_alias" ]; then
+    ln -sfT -- "$aurora_target" "$aurora_alias"
+   elif [ -e "$aurora_alias" ]; then
+    printf "Warning: %s is not a symlink, leaving it unchanged\n" "$aurora_alias" >&2
+   else
+    # An explicit AURORA_STEAM_ROOT can bypass the installer.
+    mkdir -p -- "$HOME/.steam"
+    ln -sT -- "$aurora_target" "$aurora_alias" || [ "$aurora_alias" -ef "$aurora_target" ]
    fi
   done
   # Steam registers its Vulkan overlay layer for i386 and x86_64 only. Register the arm64 build for native
