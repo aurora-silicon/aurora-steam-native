@@ -13,6 +13,45 @@ export AURORA_USERPAGES_LAUNCHER=${AURORA_USERPAGES_LAUNCHER:-$(command -v userp
 [ -x "$AURORA_USERPAGES_LAUNCHER" ] || { echo "userpages launcher not found: $AURORA_USERPAGES_LAUNCHER" >&2; exit 2; }
 [ -x "$AURORA_STEAM_ROOT/steamrtarm64/steam" ]
 export AURORA_STEAM_ROOT
+# Older installations left Valve's shader helpers at 0666. Avoid starting
+# Python on the common path and never follow links or chmod by pathname.
+aurora_runtime="$AURORA_STEAM_ROOT/steamrtarm64"
+aurora_repair=()
+for aurora_helper in fossilize_replay vulkandriverquery gldriverquery; do
+ aurora_path="$aurora_runtime/$aurora_helper"
+ if [[ ! -L "$aurora_path" && -f "$aurora_path" && ! -x "$aurora_path" ]]; then
+  aurora_repair+=("$aurora_helper")
+ fi
+done
+if (( ${#aurora_repair[@]} )) && [[ ! -L "$AURORA_STEAM_ROOT" && ! -L "$aurora_runtime" ]]; then
+ python3 -I - "$AURORA_STEAM_ROOT" "${aurora_repair[@]}" <<'PYTHON' || true
+import os, stat, struct, sys
+
+try:
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_PATH
+    root = os.open(sys.argv[1], flags)
+    runtime = os.open("steamrtarm64", flags, dir_fd=root)
+except OSError:
+    sys.exit(0)
+for name in sys.argv[2:]:
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=runtime)
+        with os.fdopen(fd, "rb", buffering=0) as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o111:
+                continue
+            # Little-endian ELF64, ET_EXEC or ET_DYN, EM_AARCH64.
+            header = stream.read(64)
+            if len(header) != 64 or not header.startswith(b"\x7fELF\x02\x01"):
+                continue
+            kind, machine = struct.unpack_from("<HH", header, 16)
+            if kind in (2, 3) and machine == 183:
+                os.fchmod(fd, 0o755)
+    except OSError:
+        # A read-only or concurrently updated client can still launch.
+        continue
+PYTHON
+fi
 # Valve's steam.sh raises the soft open-file limit to the hard limit before it
 # starts the client; the native entry point skips that script. Under a systemd
 # user unit the soft limit is 1024, and current clients exhaust it while starting
