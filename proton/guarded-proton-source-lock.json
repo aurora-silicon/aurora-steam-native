@@ -31,6 +31,10 @@
     "prepared_ge_signal_source_after_guard_sha256": "71cfe3e7d9d4ce7603d5a9b368b3ab9dd021c83b5e28a471f420fb5b5bf30509",
     "historical_unix_ntdll_sha256": "3873e000c3a04b2d1bb6929d23a1ebb8da93046a3f9476d65df90f444f90836d"
   },
+  "yield_backoff": {
+    "path": "proton/wine-arm64-yield-spin-backoff.patch",
+    "public_patch_sha256": "0f95441b879a59f57769fa5aea9977f2db85c33a004c5b3eb558e7f13a3ff83e"
+  },
   "fex": {
     "repo": "https://github.com/FEX-Emu/FEX",
     "vendor_ge_commit": "82510eb452b258959ef982be58a9c3c1bafc82a4",

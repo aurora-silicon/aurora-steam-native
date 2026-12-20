@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Build the aarch64 Unix ntdll.so of GE-Proton11-7 with the SVE payload guard,
-# from the sources pinned in guarded-proton-source-lock.json.
+# Build the aarch64 Unix ntdll.so of GE-Proton11-7 with the SVE payload guard
+# and yield backoff from the sources pinned in guarded-proton-source-lock.json.
 #
 #   proton/build-guarded-ntdll.sh [WORKDIR]
 #
@@ -14,6 +14,7 @@ set -euo pipefail
 HERE=$(dirname -- "$(readlink -f -- "$0")")
 LOCK=$HERE/guarded-proton-source-lock.json
 PATCH=$HERE/wine-arm64-sve-payload-guard.patch
+YIELD_PATCH=$HERE/wine-arm64-yield-spin-backoff.patch
 WORK=$(mkdir -p -- "${1:-guarded-build}" && cd -- "${1:-guarded-build}" && pwd)
 IMAGE=${AURORA_GUARD_BUILD_IMAGE:-docker.io/library/debian:trixie}
 
@@ -30,6 +31,7 @@ fetch_commit() { # dir repo commit [depth]
 }
 
 check "$(lock guard.public_patch_sha256)" "$PATCH"
+check "$(lock yield_backoff.public_patch_sha256)" "$YIELD_PATCH"
 
 echo "== GE-Proton $(lock base.release)"
 fetch_commit "$WORK/ge" "$(lock base.repo)" "$(lock base.commit)"
@@ -69,6 +71,8 @@ fi
 	sed -n '/^### (2) WINE PATCHING ###/,/^### END WINE PATCHING ###/p' "$PREP"
 } > "$WORK/prep-wine.sh"
 cp -- "$PATCH" "$WORK/guard.patch"
+cp -- "$YIELD_PATCH" "$WORK/yield.patch"
+cp -- "$HERE/test-yield-spin-backoff.sh" "$HERE/yield-spin-backoff-test.c" "$WORK/"
 
 cat > "$WORK/container-build.sh" <<'EOF'
 #!/bin/bash
@@ -87,6 +91,9 @@ bash /b/prep-wine.sh > /b/prep.log 2>&1 || { tail -30 /b/prep.log; exit 1; }
 cd wine
 echo "== SVE payload guard"
 patch -Np1 < /b/guard.patch
+echo "== ARM64 yield backoff"
+patch -Np1 -F0 --no-backup-if-mismatch < /b/yield.patch
+CC=clang bash /b/test-yield-spin-backoff.sh "$PWD"
 sha256sum dlls/ntdll/unix/signal_arm64.c | cut -d' ' -f1 > /b/out/signal_arm64.c.sha256
 autoreconf -f
 ./tools/make_requests
@@ -109,11 +116,12 @@ SIGNAL=$(cat "$WORK/out/signal_arm64.c.sha256")
 [ "$SIGNAL" = "$(lock guard.prepared_ge_signal_source_after_guard_sha256)" ] ||
 	{ echo "patched signal_arm64.c ($SIGNAL) differs from the lock" >&2; exit 1; }
 GLIBC=$(objdump -T "$WORK/out/ntdll.so" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
-python3 -I - "$WORK/out" "$SIGNAL" "$GLIBC" "$IMAGE" "$(lock base.release)" <<'PY'
+python3 -I - "$WORK/out" "$SIGNAL" "$GLIBC" "$IMAGE" "$(lock base.release)" "$(lock yield_backoff.public_patch_sha256)" <<'PY'
 import hashlib, json, sys
-out, signal, glibc, image, release = sys.argv[1:]
+out, signal, glibc, image, release, yield_patch = sys.argv[1:]
 digest = hashlib.sha256(open(f"{out}/ntdll.so", "rb").read()).hexdigest()
 receipt = {"release": release, "ntdll_so_sha256": digest, "signal_arm64_c_sha256": signal,
+           "yield_backoff_patch_sha256": yield_patch,
            "max_glibc": glibc, "image": image, "compiler": open(f"{out}/compiler.txt").read().strip()}
 json.dump(receipt, open(f"{out}/receipt.json", "w"), indent=1)
 print(json.dumps(receipt, indent=1))
