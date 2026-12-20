@@ -1,7 +1,7 @@
 # Wine ARM64 / ARM64EC ntdll hot-path optimizations
 
 This patch set targets high-frequency `ntdll` paths on ARM64 and ARM64EC
-Proton builds (timekeeping, syscall dispatch, thread alerts and
+Proton builds (timekeeping, syscall dispatch, cooperative yields, thread alerts and
 `WaitOnAddress`, unwind table lookup, and `NtQueryVirtualMemory`).
 
 ## Patches
@@ -13,6 +13,7 @@ Proton builds (timekeeping, syscall dispatch, thread alerts and
 | `wine-arm64-alert-futex.patch` | `dlls/ntdll/unix/sync.c` | 3-state futex protocol (`0=idle`, `1=alerted`, `2=waiting`) for `NtAlertThreadByThreadId`/`NtWaitForAlertByThreadId`, inline AArch64 `svc #0` futex helper, 128-byte padded `tid_alert_entry` preserving full 67M addressable TID range, and `tid_alert_blocks` bounds fix |
 | `wine-arm64-futex-queue-fast-wake.patch` | `dlls/ntdll/sync.c` | 128-byte aligned `futex_queues` on ARM64/ARM64EC and `seq_cst` waiters count so `RtlWakeAddressSingle`/`RtlWakeAddressAll` skip `queue->lock` on empty buckets |
 | `wine-arm64-alert-adaptive-spin.patch` | `dlls/ntdll/unix/sync.c` | Applies after `wine-arm64-alert-futex.patch`. Per-thread adaptive history-gated spin (`WINE_ALERT_SPIN_US`) in `NtWaitForAlertByThreadId` using the EL0 counter, disarming immediately on long waits (`>= 500 us`) and all timeouts (including zero-timeout polls) |
+| `wine-arm64-yield-spin-backoff.patch` | `dlls/ntdll/unix/{sync.c,server.c,unix_private.h}` | Bound sustained explicit yields on Linux ARM64 while preserving internal wait yields |
 | `wine-ntdll-unwind-seqlock-cache.patch` | `dlls/ntdll/unwind.c`, `dlls/ntdll/signal_{arm,arm64,arm64ec,x86_64}.c` | 512-entry lockless seqlock cache in `RtlLookupFunctionEntry` backed by a seqlock-guarded sorted module exception directory table, generation invalidation on dynamic/module table mutations, precedence clamping against earlier dynamic tables/modules, and zero-initialized `UNWIND_HISTORY_TABLE` locals |
 | `wine-ntdll-virtual-query-seqlock.patch` | `dlls/ntdll/unix/virtual.c` | Nesting-safe 64-bit `virtual_seq` seqlock and lockless value-copy view cache (256-entry direct-mapped + 16-entry ring) for current-process `NtQueryVirtualMemory(MemoryBasicInformation)` |
 
@@ -86,6 +87,32 @@ clamped to `250` us, `0` disables). Any wait `>= 500` us and every timeout
 return (including zero-timeout polls) immediately disarm spinning, and
 consecutive spin misses enter cooldown to avoid oversubscription convoys.
 
+### Cooperative yields
+
+On Linux ARM64, `SwitchToThread()` calls `NtYieldExecution()`. Non-alertable
+`Sleep(0)` reaches the same function through `NtDelayExecution()`. Wine samples
+`getrusage(RUSAGE_THREAD)` before and after `sched_yield()` to compare voluntary
+and involuntary context switches. If neither count changes, Wine returns
+`STATUS_NO_YIELD_PERFORMED`. A thread repeatedly polling an idle queue can
+therefore spend a core on three system calls per iteration.
+
+`wine-arm64-yield-spin-backoff.patch` enables backoff by default. Each thread
+tracks its own streak and Wine monotonic timestamp. The first 32 calls keep
+Wine's original yield and return status, with one extra clock read and no
+sleep. A gap of at least 100 µs starts a new streak. For shorter gaps the
+requested sleeps are 50 µs on calls 33–36, 200 µs on 37–40, 500 µs on 41–48,
+and 1 ms thereafter. The counter saturates. Actual wakeup time depends on
+the scheduler.
+
+A completed sleep returns `STATUS_SUCCESS` and timestamps the wakeup so the
+sleep itself cannot reset the streak. An interrupted or failed sleep clears
+the streak and falls back to Wine's original yield without retrying. Timed
+delays and internal server timeout yields use that original path directly.
+Alertable delays keep their existing wait handling. This is a timing
+heuristic. Any thread sustaining the same pattern can incur the delay,
+including a latency-sensitive thread. No preload library or configuration
+is required.
+
 ### Unwind and `VirtualQuery` seqlock fast paths
 `wine-ntdll-unwind-seqlock-cache.patch` adds a 512-entry lockless seqlock
 cache for `RtlLookupFunctionEntry` plus a seqlock-guarded sorted module
@@ -109,37 +136,39 @@ back to the locked path.
 
 ## Where it applies
 
-Verified with zero fuzz against the prepared GE-Proton11-16 Wine tree
-(`proton-ge-custom` `49fb9cb2826e`, Wine commit `0be231deb686` + GE Wine
-patches).
+The original seven optimizations were verified with zero fuzz against the
+prepared GE-Proton11-16 Wine tree (`proton-ge-custom` `49fb9cb2826e`, Wine
+`0be231deb686` plus GE patches). Apply `wine-arm64-alert-adaptive-spin.patch`
+after `wine-arm64-alert-futex.patch`.
 
-Six of the seven patches touch disjoint files and apply independently in any
-order; `wine-arm64-alert-adaptive-spin.patch` applies after
-`wine-arm64-alert-futex.patch`. None of the patches overlap with
-`wine-arm64-sve-payload-guard.patch`, `wine-arm64ec-exception-record.patch`,
-or `wine-uninterrupted-section-abort.patch`.
+### Build wiring for yield backoff
 
-### Staging status and build wiring
+The standalone `proton/build-guarded-ntdll.sh` builds GE-Proton11-7 with
+the SVE guard and yield backoff. It verifies the two patch digests against
+`guarded-proton-source-lock.json` and runs the deterministic yield tests
+before compiling the library.
 
-No distribution package applies these seven patches yet. `aurora-proton` on
-ALARM, Fedora and NixOS rebuilds GE-Proton's Unix-side `ntdll.so` with only
-`wine-arm64-sve-payload-guard.patch` (as `wine-sve-guard.patch`). It keeps GE's
-PE-side `ntdll.dll` unchanged, so games run GE-Proton's stock ntdll paths.
+For Fedora's Aurora-Proton11-9, use the package's GE source `01bfbf67b354`,
+Valve Wine `981e2f0b9007` and Staging `6cc805ea5713`. Keep the package's
+pinned patch set (`aurora-steam-native` `44e93652cd06` for release 10) and
+append `wine-arm64-yield-spin-backoff.patch` to the patch list passed to
+`build-ntdll.sh`. The patch applies with zero fuzz on both prepared trees.
+Only the Unix `dlls/ntdll/ntdll.so` target needs rebuilding for this change.
+Run the package's `verify-proton.py STOCK/ntdll.so BUILT/ntdll.so` before
+testing in a separate copy of the matching compatibility tool. The standalone
+builder does not update distribution packages.
 
 The patches split by side:
 
 - Unix side (a `ntdll.so` rebuild): `wine-arm64-slim-syscall-dispatcher.patch`,
-  `wine-arm64-alert-futex.patch`, `wine-arm64-alert-adaptive-spin.patch` and
+  `wine-arm64-alert-futex.patch`, `wine-arm64-alert-adaptive-spin.patch`,
+  `wine-arm64-yield-spin-backoff.patch` and
   `wine-ntdll-virtual-query-seqlock.patch`.
 - PE side (an ARM64X `ntdll.dll` rebuild): `wine-arm64-el0-qpc.patch`,
   `wine-arm64-futex-queue-fast-wake.patch` and
   `wine-ntdll-unwind-seqlock-cache.patch`.
 
-`proton/build-guarded-ntdll.sh` and `proton/guarded-proton-source-lock.json`
-remain pinned to GE-Proton11-7's SVE payload guard lock until that lock is
-bumped.
-
-## Evidence
+## GE-Proton11-16 evidence before yield backoff
 
 Built with LLVM/clang + llvm-mingw for ARM64X (`--enable-archs=arm64ec,aarch64`)
 against the GE-Proton11-16 prepared Wine tree and verified for binary ABI
@@ -165,7 +194,7 @@ across repeated runs:
 | 6-thread `VirtualQuery` concurrent stress (500 ms, 4 readers / 2 mutators) | — | `6.37M` queries vs `18,572` mutations, `0` errors |
 | `SuspendThread` + `Get/SetThreadContext` mid-syscall FP/XMM + fault-in-syscall + VEH | — | `0` XMM/MXCSR corruptions, `xmm_ok=1`, VEH recovery pass |
 
-## Using it
+## Using the original seven patches
 
 1. Prepare the GE-Proton11-16 Wine tree (including GE's Wine patch queue).
 2. Apply the patches in order (or select any independent subset, keeping
@@ -188,6 +217,22 @@ across repeated runs:
 4. Replace both `files/lib/wine/aarch64-windows/ntdll.dll` and
    `files/lib/wine/aarch64-unix/ntdll.so` in a separate copy of the
    compatibility tool.
+
+## Testing yield backoff
+
+On Linux, point the test at the prepared, patched Wine source directory.
+
+    proton/test-yield-spin-backoff.sh /path/to/ge/wine
+    proton/test-yield-spin-backoff.sh /path/to/ge/wine --benchmark
+
+The script compiles the actual yield and delay functions from `sync.c` into
+`yield-spin-backoff-test.c` with a native C compiler. A simulated clock tests
+the threshold, reset boundary, sleep cap, thread isolation, interrupt handling
+and wait paths. The optional benchmark uses real Linux calls and compares
+thread CPU time against elapsed time for three seconds per path. Run it on a
+quiet CPU. Scheduler contention can already throttle the baseline. This
+measurement covers the Unix loop only and needs separate validation under
+the target runtime.
 
 ## Running the verification test
 
