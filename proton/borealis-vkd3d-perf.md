@@ -48,6 +48,13 @@ depth-only list after checking the allocations. Keep the activation, clear
 and barriers in their recorded positions. If the overwrite or independence
 checks fail, keep the copy.
 
+For shadow views, check the upload address against the Vulkan device's
+minimum uniform buffer offset alignment. Borealis can expose a 16-byte
+offset, so uploads between 256-byte boundaries can also skip the copy.
+Keep the public D3D12 constant buffer view and the HDR path aligned to
+256 bytes. The source must still have 1024 bytes available and every
+eligible shader must limit its reads to the first 864 bytes.
+
 Track up to 4096 potentially aliasing slots per descriptor page. The
 previous limit of 2048 forced large shadow lists back to the public copy.
 The larger table costs 8 KiB per page. Overflow still keeps the copy.
