@@ -155,7 +155,26 @@ Windows games run through an ARM64 Proton build (for example GE-Proton's
 Wine signal-handling fix that ARM64 Proton currently needs on CPUs that
 implement SME without SVE.
 
+With Aurora Proton installed, press Play: no launch option, environment
+variable or compatibility setting is needed. Steam would otherwise run Windows
+games in Proton Experimental or in the tool Valve names for the title, so the
+launcher makes Aurora Proton the default for every Windows game. It finds the
+tool the distribution prepared, or one in Steam's `compatibilitytools.d`.
+Native Linux games stay native. Your own choices stay in charge:
+
+- A tool chosen in a game's Properties > Compatibility is used for that game.
+- A default other than Aurora Proton chosen in Steam's Settings > Compatibility
+  is used, from the next start of Steam, and leaves Valve's titles to Valve.
+- `STEAM_COMPAT_TOOL_MAPPINGS`, the client's own variable, is left alone when
+  it is already set.
+
+Each start records the result as `Compatibility tool mappings` in
+`~/.local/state/aurora-steam-native4k/console.log`.
+
 ## FEX Vulkan thunks
+
+Windows games in Aurora Proton do not need this section: Proton is native ARM64
+and already uses the host's Vulkan driver.
 
 For x86-64/i686 games or x86-64 Proton running under `SteamLinuxRuntime_4` with
 FEX, set the game's Steam Launch Options to `aurora-fex-vk %command%` to expose

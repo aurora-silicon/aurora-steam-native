@@ -91,6 +91,97 @@ if [ "${AURORA_VKD3D_FORCE_HOST_CACHED:-1}" != 0 ]; then
   esac
  fi
 fi
+# Steam runs Windows games in its own Proton Experimental until told otherwise,
+# and the tool Valve names for a title outranks the default in Settings. Neither
+# has the FEX, Wine and Direct3D builds in Aurora Proton, so make that the
+# default when it is present. The client reads "<app ID> <priority> <tool>" here;
+# app ID 0 is the default for every game that needs a compatibility tool.
+# Valve's titles use 100 or less unless its data says otherwise, and a choice in a
+# game's properties is 250. From 250 a default would also move native Linux games
+# to Proton, so stay between.
+# A different default already chosen in Settings is left in charge.
+if [[ ! ${STEAM_COMPAT_TOOL_MAPPINGS+x} ]] &&
+   [[ -n "${STEAM_EXTRA_COMPAT_TOOLS_PATHS:-}" || -d "$AURORA_STEAM_ROOT/compatibilitytools.d" ||
+      -d /usr/share/steam/compatibilitytools.d || -d /usr/local/share/steam/compatibilitytools.d ]]; then
+ aurora_tool=$(python3 -I - "$AURORA_STEAM_ROOT" "${STEAM_EXTRA_COMPAT_TOOLS_PATHS:-}" <<'PYTHON'
+import re, sys
+from pathlib import Path
+
+TOKEN = re.compile(r'"((?:\\.|[^"\\])*)"|([{}])|//[^\n]*')
+
+
+def load(path):
+    top = node = {}
+    parents, key = [], None
+    for match in TOKEN.finditer(path.read_text(encoding="utf-8", errors="replace")):
+        word, brace = match.groups()
+        if brace == "{":
+            parents.append(node)
+            child = node[key] = {}
+            node, key = child, None
+        elif brace:
+            node, key = parents.pop(), None
+        elif word is not None and key is None:
+            key = word
+        elif word is not None:
+            node[key], key = word, None
+    if parents:
+        raise ValueError(f"unfinished file: {path}")
+    return top
+
+
+def get(node, *names):
+    for name in names:
+        if not isinstance(node, dict):
+            return None
+        node = next((value for key, value in node.items() if str(key).lower() == name), None)
+    return node
+
+
+def aurora_tools(directory):
+    try:
+        tools = get(load(directory / "compatibilitytool.vdf"), "compatibilitytools", "compat_tools")
+    except (OSError, ValueError, IndexError):
+        return []
+    if not isinstance(tools, dict) or not (directory / "proton").is_file():
+        return []
+    return [name for name in tools if re.fullmatch(r"Aurora-Proton[\w.+-]*", str(name))]
+
+
+def version(name):
+    return [int(part) for part in re.findall(r"\d+", name)]
+
+
+root = Path(sys.argv[1])
+try:
+    chosen = get(load(root / "config/config.vdf"), "installconfigstore", "software", "valve", "steam",
+                 "compattoolmapping", "0", "name")
+except FileNotFoundError:
+    chosen = None
+except (OSError, ValueError, IndexError):
+    # A file that cannot be read may still hold a choice.
+    sys.exit(0)
+if chosen and not str(chosen).startswith("Aurora-Proton"):
+    sys.exit(0)
+# The packaged tool first, then the directories Steam itself searches.
+paths = [Path(path) for path in sys.argv[2].split(":") if path]
+paths += [root / "compatibilitytools.d", Path("/usr/share/steam/compatibilitytools.d"),
+          Path("/usr/local/share/steam/compatibilitytools.d")]
+for path in paths:
+    try:
+        directories = [path, *path.iterdir()]
+    except OSError:
+        continue
+    names = [name for directory in directories for name in aurora_tools(directory)]
+    if names:
+        print(max(names, key=version))
+        break
+PYTHON
+ ) || aurora_tool=
+ if [ -n "$aurora_tool" ]; then
+  export STEAM_COMPAT_TOOL_MAPPINGS="0 200 $aurora_tool"
+ fi
+fi
 # steamclient.so, steamui.so and the other client modules link a private libpng
 # 1.6.37 and export its symbols. Steam's bundled SDL3_image loads the host's
 # libpng16.so.16 for the client's PNG images, and calls inside that library then
@@ -141,6 +232,7 @@ AURORA_STEAM_CONSOLE_LOG=${AURORA_STEAM_CONSOLE_LOG:-${XDG_STATE_HOME:-$HOME/.lo
 umask 077
 mkdir -p -- "$(dirname -- "$AURORA_STEAM_CONSOLE_LOG")"
 exec >> "$AURORA_STEAM_CONSOLE_LOG" 2>&1
+echo "Compatibility tool mappings: ${STEAM_COMPAT_TOOL_MAPPINGS:-none, Steam chooses}"
 # Vendor steam.sh documents exit42 as an explicit request to restart.
 # Keep the parent and every requested restart inside this inherited4K tree.
 exec "$AURORA_USERPAGES_LAUNCHER" 4k /bin/bash -c '
