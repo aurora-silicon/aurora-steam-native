@@ -147,6 +147,10 @@ exec "$AURORA_USERPAGES_LAUNCHER" 4k /bin/bash -c '
  set -euo pipefail
  [ "$(getconf PAGE_SIZE)" = 4096 ] || { echo "4K process contract not active" >&2; exit 2; }
  cd "$AURORA_STEAM_ROOT"
+ # The client starts host programs (xdg-open, lspci) with SYSTEM_LD_LIBRARY_PATH and SYSTEM_PATH, and falls back
+ # to its own library path without them. Its older libnghttp2 then breaks every program that uses the libcurl
+ # of the host. Save both before the client directories go in front, as the vendor steam.sh does.
+ export SYSTEM_LD_LIBRARY_PATH="${LD_LIBRARY_PATH-}" SYSTEM_PATH="$PATH"
  export LD_LIBRARY_PATH="$AURORA_STEAM_ROOT/steamrtarm64:$AURORA_STEAM_ROOT/steamrtarm64/libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
  unset STEAM_RUNTIME STEAM_RUNTIME_LIBRARY_PATH
  AURORA_CLIENT_PRELOAD_SET=${AURORA_STEAM_CLIENT_PRELOAD+x}
