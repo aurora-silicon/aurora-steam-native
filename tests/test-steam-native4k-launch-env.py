@@ -32,9 +32,17 @@ class LaunchEnvironment(unittest.TestCase):
                 for lib in bridge:
                     (root / lib).touch()
             report = root / "report"
-            # Stands in for the client: record the preload and args it starts with.
-            steam.write_text("#!/bin/sh\necho \"preload=${LD_PRELOAD-<unset>}\" >> \"$REPORT\"\n"
-                             "echo \"args=$*\" >> \"$REPORT\"\n")
+            # Stands in for the client: record the preload and args it starts with, its library path, and
+            # the environment of a host program it starts with the same assignments as the real client.
+            steam.write_text("""#!/bin/sh
+exec >> "$REPORT"
+echo "preload=${LD_PRELOAD-<unset>}"
+echo "args=$*"
+echo "client_libs=$LD_LIBRARY_PATH"
+LD_LIBRARY_PATH="${SYSTEM_LD_LIBRARY_PATH-${LD_LIBRARY_PATH}}" PATH="${SYSTEM_PATH-${PATH}}" \\
+    /bin/sh -c 'echo "host_libs=$LD_LIBRARY_PATH"; echo "host_path=$PATH"'
+echo "system_path=${SYSTEM_PATH-<unset>}"
+""")
             steam.chmod(0o755)
             for runtime in ("ubuntu12_32", "ubuntu12_64"):
                 (root / "steam" / runtime).mkdir()
@@ -232,6 +240,22 @@ class LaunchEnvironment(unittest.TestCase):
     def test_missing_libpng_leaves_preload_alone(self):
         values, _, _, _ = self.run_loop(libpng="/nonexistent/libpng16.so.16", caller_preload="/opt/other.so")
         self.assertEqual(values["preload"], "/opt/other.so")
+
+    def test_host_programs_do_not_get_the_client_libraries(self):
+        values, provider, _, _ = self.run_loop()
+        runtime = Path(provider).parents[1] / "steam/steamrtarm64"
+        self.assertEqual(values["client_libs"], f"{runtime}:{runtime}/libs")
+        self.assertEqual(values["host_libs"], "")
+        self.assertEqual(values["system_path"], values["host_path"])
+
+    def test_host_programs_keep_the_callers_library_path(self):
+        # Inherited SYSTEM_ values describe the session of an outer client, not this one.
+        values, provider, _, _ = self.run_loop(extra_env={
+            "LD_LIBRARY_PATH": "/opt/a b:/opt/c", "SYSTEM_LD_LIBRARY_PATH": "/stale", "SYSTEM_PATH": "/stale"})
+        runtime = Path(provider).parents[1] / "steam/steamrtarm64"
+        self.assertEqual(values["client_libs"], f"{runtime}:{runtime}/libs:/opt/a b:/opt/c")
+        self.assertEqual(values["host_libs"], "/opt/a b:/opt/c")
+        self.assertNotIn("/stale", values["system_path"])
 
     def test_default_channel_does_not_force_publicbeta(self):
         values, _, _, _ = self.run_loop(extra_args=("-silent",))
