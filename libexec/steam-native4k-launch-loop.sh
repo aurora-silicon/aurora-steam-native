@@ -13,6 +13,45 @@ export AURORA_USERPAGES_LAUNCHER=${AURORA_USERPAGES_LAUNCHER:-$(command -v userp
 [ -x "$AURORA_USERPAGES_LAUNCHER" ] || { echo "userpages launcher not found: $AURORA_USERPAGES_LAUNCHER" >&2; exit 2; }
 [ -x "$AURORA_STEAM_ROOT/steamrtarm64/steam" ]
 export AURORA_STEAM_ROOT
+# Older installations left Valve's shader helpers at 0666. Avoid starting
+# Python on the common path and never follow links or chmod by pathname.
+aurora_runtime="$AURORA_STEAM_ROOT/steamrtarm64"
+aurora_repair=()
+for aurora_helper in fossilize_replay vulkandriverquery gldriverquery; do
+ aurora_path="$aurora_runtime/$aurora_helper"
+ if [[ ! -L "$aurora_path" && -f "$aurora_path" && ! -x "$aurora_path" ]]; then
+  aurora_repair+=("$aurora_helper")
+ fi
+done
+if (( ${#aurora_repair[@]} )) && [[ ! -L "$AURORA_STEAM_ROOT" && ! -L "$aurora_runtime" ]]; then
+ python3 -I - "$AURORA_STEAM_ROOT" "${aurora_repair[@]}" <<'PYTHON' || true
+import os, stat, struct, sys
+
+try:
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_PATH
+    root = os.open(sys.argv[1], flags)
+    runtime = os.open("steamrtarm64", flags, dir_fd=root)
+except OSError:
+    sys.exit(0)
+for name in sys.argv[2:]:
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=runtime)
+        with os.fdopen(fd, "rb", buffering=0) as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o111:
+                continue
+            # Little-endian ELF64, ET_EXEC or ET_DYN, EM_AARCH64.
+            header = stream.read(64)
+            if len(header) != 64 or not header.startswith(b"\x7fELF\x02\x01"):
+                continue
+            kind, machine = struct.unpack_from("<HH", header, 16)
+            if kind in (2, 3) and machine == 183:
+                os.fchmod(fd, 0o755)
+    except OSError:
+        # A read-only or concurrently updated client can still launch.
+        continue
+PYTHON
+fi
 # Valve's steam.sh raises the soft open-file limit to the hard limit before it
 # starts the client; the native entry point skips that script. Under a systemd
 # user unit the soft limit is 1024, and current clients exhaust it while starting
@@ -73,6 +112,21 @@ if [ -n "$AURORA_STEAM_LIBPNG" ] && [ -r "$AURORA_STEAM_LIBPNG" ]; then
 else
  unset AURORA_STEAM_CLIENT_PRELOAD
 fi
+# The native streaming_client inherits the client preload. The small shim
+# opens its VA backend only on a stateless H.264 probe in that executable.
+aurora_libexec=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+if [[ "$aurora_libexec" != *[[:space:]:]* ]] && [ -x "$AURORA_STEAM_ROOT/steamrtarm64/streaming_client" ] &&
+   [ -r "$aurora_libexec/remote-play.so" ] && [ -r "$aurora_libexec/remote-play-va.so" ]; then
+ aurora_preload=${AURORA_STEAM_CLIENT_PRELOAD:-${LD_PRELOAD:-}}
+ export AURORA_STEAM_CLIENT_PRELOAD="${aurora_preload:+$aurora_preload:}$aurora_libexec/remote-play.so"
+fi
+# Keep the cache adapter last. It removes its own entry before the client
+# starts any child processes, leaving the existing preloads in order.
+if [[ "$aurora_libexec" != *[[:space:]:]* ]] && [ -f "$AURORA_STEAM_ROOT/steamrtarm64/fossilize_replay" ] &&
+   [ -r "$aurora_libexec/steam-shader-cache.so" ]; then
+ aurora_preload=${AURORA_STEAM_CLIENT_PRELOAD:-${LD_PRELOAD:-}}
+ export AURORA_STEAM_CLIENT_PRELOAD="${aurora_preload:+$aurora_preload:}$aurora_libexec/steam-shader-cache.so"
+fi
 # The session can retain an older deprecated ICD override after the Steam
 # wrapper selects a newer prefix. Keep one source of Vulkan driver selection
 # for Steam and every runtime child; older loaders use their default catalog.
@@ -125,8 +179,16 @@ exec "$AURORA_USERPAGES_LAUNCHER" 4k /bin/bash -c '
   # The native entry does not make the links and an update removes them, so redo them before each start.
   for aurora_link in bin32:ubuntu12_32 bin64:ubuntu12_64; do
    aurora_target="$AURORA_STEAM_ROOT/${aurora_link#*:}"
-   if [ -d "$aurora_target" ]; then
-    ln -sfn -- "$aurora_target" "$HOME/.steam/${aurora_link%%:*}"
+   [ -d "$aurora_target" ] || continue
+   aurora_alias="$HOME/.steam/${aurora_link%%:*}"
+   if [ -L "$aurora_alias" ]; then
+    ln -sfT -- "$aurora_target" "$aurora_alias"
+   elif [ -e "$aurora_alias" ]; then
+    printf "Warning: %s is not a symlink, leaving it unchanged\n" "$aurora_alias" >&2
+   else
+    # An explicit AURORA_STEAM_ROOT can bypass the installer.
+    mkdir -p -- "$HOME/.steam"
+    ln -sT -- "$aurora_target" "$aurora_alias" || [ "$aurora_alias" -ef "$aurora_target" ]
    fi
   done
   # Steam registers its Vulkan overlay layer for i386 and x86_64 only. Register the arm64 build for native
@@ -151,6 +213,42 @@ exec "$AURORA_USERPAGES_LAUNCHER" 4k /bin/bash -c '
 }
 AURORA_LAYER_EOF
    mv -f -- "$aurora_layers/aurora-steamoverlay_arm64.json.tmp" "$aurora_layers/aurora-steamoverlay_arm64.json"
+  fi
+  # The native capture library has private entry point names. Defer to
+  # Steam if it registers the ARM64 layer itself after a client update.
+  aurora_capture="$AURORA_STEAM_ROOT/steamrtarm64/libVkLayer_steam_fossilize.so"
+  aurora_manifest="$aurora_layers/aurora-steamfossilize_arm64.json"
+  if [ -f "$aurora_capture" ] && [ -r "$aurora_capture" ] && [ ! -e "$aurora_layers/steamfossilize_arm64.json" ]; then
+   if ! python3 -I - "$aurora_capture" "$aurora_manifest" <<\AURORA_FOSSILIZE_EOF
+import json, os, sys, tempfile
+from pathlib import Path
+
+library, manifest = map(Path, sys.argv[1:])
+layer = {
+    "name": "VK_LAYER_VALVE_steam_fossilize_arm64",
+    "type": "GLOBAL",
+    "library_path": str(library),
+    "api_version": "1.3.207",
+    "implementation_version": "1",
+    "description": "Steam Pipeline Caching Layer",
+    "disable_environment": {"DISABLE_VK_LAYER_VALVE_steam_fossilize_1": "1"},
+    "enable_environment": {"ENABLE_VK_LAYER_VALVE_steam_fossilize_1": "1"},
+    "functions": {
+        "vkGetInstanceProcAddr": "VK_LAYER_fossilize_GetInstanceProcAddr",
+        "vkGetDeviceProcAddr": "VK_LAYER_fossilize_GetDeviceProcAddr",
+    },
+}
+manifest.parent.mkdir(parents=True, exist_ok=True)
+with tempfile.TemporaryDirectory(dir=manifest.parent) as directory:
+    tmp = Path(directory) / manifest.name
+    tmp.write_text(json.dumps({"file_format_version": "1.0.0", "layer": layer}, indent=2) + "\n")
+    os.replace(tmp, manifest)
+AURORA_FOSSILIZE_EOF
+   then
+    echo "Warning: cannot register the ARM64 Steam pipeline caching layer" >&2
+   fi
+  elif [ -f "$aurora_manifest" ]; then
+   rm -f -- "$aurora_manifest" || echo "Warning: cannot remove stale $aurora_manifest" >&2
   fi
   printf "Aurora native Steam parent_pid=%s pages=4096 requested_restarts=%s\n" "$$" "$AURORA_RESTARTS" >&2
   sha256sum "$AURORA_NATIVE_BINARY" >&2

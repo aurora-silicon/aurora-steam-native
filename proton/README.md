@@ -46,8 +46,10 @@ The script needs `git`, `curl`, `python3` and `podman` on the host, about
 1.6 GB in WORKDIR (default `./guarded-build`) and some ten minutes. It fetches
 GE-Proton, Wine, Wine-staging, the llvm-mingw toolchain and the Vulkan registry
 at the commits and digests in `guarded-proton-source-lock.json`, checks GE's
-preparation script and this patch against the lock, and runs GE's own Wine
-preparation section unchanged. The Wine preparation and the build run in a
+preparation script and both patches against the lock, and runs GE's own Wine
+preparation section unchanged. The build also applies and tests the
+[cooperative yield backoff](arm64-ntdll-perf.md#cooperative-yields) by default.
+The Wine preparation and the build run in a
 Debian 13 container, the base of Steam Linux Runtime 4. Valve's Wine tree does
 not carry `include/wine/vulkan.h`, so the script generates it with
 `make_vulkan` from the pinned `vk.xml` and `video.xml` before configuring.

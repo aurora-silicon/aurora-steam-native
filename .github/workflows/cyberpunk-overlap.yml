@@ -1,0 +1,25 @@
+name: Cyberpunk overlap tests
+
+on:
+  pull_request:
+    paths:
+      - proton/vkd3d-borealis-cyberpunk-overlap.patch
+      - tests/cyberpunk/**
+      - tests/test-cyberpunk-overlap.py
+      - .github/workflows/cyberpunk-overlap.yml
+
+permissions:
+  contents: read
+
+jobs:
+  overlap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 tests/test-cyberpunk-overlap.py -v
+        env:
+          CC: clang
+          CFLAGS: -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all

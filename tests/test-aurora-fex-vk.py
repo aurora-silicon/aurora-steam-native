@@ -381,7 +381,11 @@ class FexVkTest(unittest.TestCase):
 
     def test_non_fex_command_passes_through_unchanged(self):
         self.install_host_icd("aurora")
-        env = self.base_env(EXISTING="yes")
+        self.install_fex_thunks()
+        env = self.base_env(PROTON_USE_ARM64="1", STEAM_COMPAT_TOOL_PATHS="/opt/Aurora-Proton",
+                            ENABLE_VK_LAYER_VALVE_steam_fossilize_1="1",
+                            STEAM_COMPAT_SHADER_PATH="/library with spaces/shadercache/42",
+                            MESA_DISK_CACHE_READ_ONLY_FOZ_DBS="steam_cache", MESA_SHADER_CACHE_DIR="/cache")
         new_env, info = MOD.prepare_launch_env(
             ["/usr/bin/aurora-proton", "waitforexitandrun", "game.exe"],
             env,

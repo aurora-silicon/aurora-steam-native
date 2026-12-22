@@ -20,6 +20,10 @@ EXPECTED_PATCHES = [
     ("ge-proton11-9/wine-arm64-futex-queue-fast-wake.patch", ["dlls/ntdll/sync.c"]),
     ("wine-arm64-alert-adaptive-spin.patch", ["dlls/ntdll/unix/sync.c"]),
     (
+        "wine-arm64-yield-spin-backoff.patch",
+        ["dlls/ntdll/unix/server.c", "dlls/ntdll/unix/sync.c", "dlls/ntdll/unix/unix_private.h"],
+    ),
+    (
         "wine-ntdll-unwind-seqlock-cache.patch",
         [
             "dlls/ntdll/signal_arm.c",
@@ -96,6 +100,10 @@ class TestProtonNtdllPerfPatches(unittest.TestCase):
         guard_patch = PROTON_DIR / "wine-arm64-sve-payload-guard.patch"
         digest = hashlib.sha256(guard_patch.read_bytes()).hexdigest()
         self.assertEqual(digest, lock["guard"]["public_patch_sha256"])
+        backoff = lock["yield_backoff"]
+        self.assertEqual(backoff["path"], "proton/wine-arm64-yield-spin-backoff.patch")
+        self.assertEqual(hashlib.sha256((ROOT / backoff["path"]).read_bytes()).hexdigest(),
+                         backoff["public_patch_sha256"])
 
 
 if __name__ == "__main__":
