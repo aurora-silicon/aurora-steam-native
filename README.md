@@ -107,6 +107,9 @@ to opt in to the public beta channel), checks every archive against the size and
 SHA-256 in Valve's manifest, unpacks it into `~/.local/share/Steam-ARM64`, and
 creates the usual `~/.steam/root`, `~/.steam/steam` and `~/.steam/sdkarm64`
 links. It refuses to overwrite an existing installation or a conflicting link.
+Before each start the launch loop also points `~/.steam/bin32`, `bin64`, `sdk32`
+and `sdk64` at this client. Native x86 games load `steamclient.so` through the
+last two.
 It also installs `steam-native4k`, its launch loop and a desktop entry under
 `~/.local`; the icon is copied from the freshly installed client.
 

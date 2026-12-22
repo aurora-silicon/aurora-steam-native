@@ -16,7 +16,7 @@ LOOP = Path(__file__).parents[1] / "libexec/steam-native4k-launch-loop.sh"
 
 class LaunchEnvironment(unittest.TestCase):
     def run_loop(self, provider_exists=True, caller_provider=None, soft_nofile=None, launcher_from_path=False,
-                 libpng=None, caller_preload=None, beta=None, extra_args=(), sdk64_present=False,
+                 libpng=None, caller_preload=None, beta=None, extra_args=(), sdk=(),
                  fex_profilestats=None, extra_env=None, expect_rc=0, bridge=(), runtime_files=()):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -38,10 +38,10 @@ class LaunchEnvironment(unittest.TestCase):
             steam.chmod(0o755)
             for runtime in ("ubuntu12_32", "ubuntu12_64"):
                 (root / "steam" / runtime).mkdir()
-            if sdk64_present:
-                sdk = root / ".steam/sdk64/steamclient.so"
-                sdk.parent.mkdir(parents=True)
-                sdk.write_bytes(b"fake")
+            for bits in sdk:
+                library = root / f"steam/linux{bits}/steamclient.so"
+                library.parent.mkdir()
+                library.write_bytes(b"fake")
             # Stands in for userpages: record what the loop exported, then run the restart
             # loop it was given (without the page-size argument), as userpages does.
             launcher = root / "userpages"
@@ -245,11 +245,38 @@ class LaunchEnvironment(unittest.TestCase):
         values, _, _, _ = self.run_loop(beta="bad channel!", expect_rc=2)
         self.assertIn("Invalid AURORA_STEAM_BETA", values["_console_log"])
 
-    def test_missing_sdk64_logs_warning_and_present_sdk64_is_quiet(self):
-        missing, _, _, _ = self.run_loop(sdk64_present=False)
+    def test_missing_x86_sdk_logs_warning_and_first_start_links_it(self):
+        missing, _, _, _ = self.run_loop()
         self.assertIn("sdk64/steamclient.so does not resolve", missing["_console_log"])
-        present, _, _, _ = self.run_loop(sdk64_present=True)
+        # A new home has no ~/.steam/sdk64: the loop makes the link before it checks.
+        present, _, _, _ = self.run_loop(sdk=(32, 64))
         self.assertNotIn("sdk64/steamclient.so does not resolve", present["_console_log"])
+
+    def test_sdk_links_follow_this_client(self):
+        with tempfile.TemporaryDirectory() as home:
+            aliases = Path(home) / ".steam"
+            aliases.mkdir()
+            for bits in (32, 64):
+                other = Path(home) / f"other/linux{bits}"
+                other.mkdir(parents=True)
+                (other / "steamclient.so").write_bytes(b"other")
+                (aliases / f"sdk{bits}").symlink_to(other)
+            _, provider, _, _ = self.run_loop(extra_env={"HOME": home}, sdk=(32, 64))
+            steam = Path(provider).parents[1] / "steam"
+            for bits in (32, 64):
+                self.assertEqual((aliases / f"sdk{bits}").readlink(), steam / f"linux{bits}")
+
+    def test_client_without_x86_sdk_keeps_a_working_link(self):
+        with tempfile.TemporaryDirectory() as home:
+            other = Path(home) / "other/linux64"
+            other.mkdir(parents=True)
+            (other / "steamclient.so").write_bytes(b"other")
+            link = Path(home) / ".steam/sdk64"
+            link.parent.mkdir()
+            link.symlink_to(other)
+            values, _, _, _ = self.run_loop(extra_env={"HOME": home})
+            self.assertEqual(link.readlink(), other)
+            self.assertNotIn("sdk64/steamclient.so does not resolve", values["_console_log"])
 
     def test_runtime_links_are_created_and_refreshed(self):
         with tempfile.TemporaryDirectory() as home:
@@ -269,10 +296,13 @@ class LaunchEnvironment(unittest.TestCase):
             aliases = Path(home) / ".steam"
             (aliases / "bin32").mkdir(parents=True)
             (aliases / "bin64").write_text("keep")
-            values, _, _, _ = self.run_loop(extra_env={"HOME": home})
+            (aliases / "sdk64").mkdir()
+            values, _, _, _ = self.run_loop(extra_env={"HOME": home}, sdk=(32, 64))
             self.assertIn("args", values)
             self.assertEqual(list((aliases / "bin32").iterdir()), [])
             self.assertEqual((aliases / "bin64").read_text(), "keep")
+            self.assertEqual(list((aliases / "sdk64").iterdir()), [])
+            self.assertIn("sdk64 is not a symlink", values["_console_log"])
 
     def test_fex_profilestats_defaults_off_and_preserves_caller_override(self):
         default_values, _, _, _ = self.run_loop()

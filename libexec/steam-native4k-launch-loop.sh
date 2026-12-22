@@ -171,13 +171,12 @@ exec "$AURORA_USERPAGES_LAUNCHER" 4k /bin/bash -c '
   AURORA_NATIVE_BINARY="$AURORA_STEAM_ROOT/steamrtarm64/steam"
   [ -x "$AURORA_NATIVE_BINARY" ] || { echo "Native Steam entry missing after update" >&2; exit 2; }
   python3 -c "import pathlib,struct,sys; d=pathlib.Path(sys.argv[1]).open(\"rb\").read(20); assert d[:4]==b\"\\x7fELF\" and d[4:6]==bytes([2,1]) and struct.unpack_from(\"<H\",d,18)[0]==183, \"Steam entry is not ELF64 little-endian AArch64\"" "$AURORA_NATIVE_BINARY"
-  if [ ! -r "$HOME/.steam/sdk64/steamclient.so" ]; then
-   printf "Warning: %s/.steam/sdk64/steamclient.so does not resolve; x86_64/FEX games need linux64/steamclient.so\n" "$HOME" >&2
-  fi
   # The vendor steam.sh links ~/.steam/bin32 and bin64 to the runtime directories before every start, and
   # Steam builds the LD_PRELOAD of each game of gameoverlayrenderer.so from them (bin64/../steamrtarm64 for arm64).
   # The native entry does not make the links and an update removes them, so redo them before each start.
-  for aurora_link in bin32:ubuntu12_32 bin64:ubuntu12_64; do
+  # The same goes for sdk32 and sdk64, where libsteam_api.so in native x86 games (run by FEX) loads
+  # steamclient.so. They must follow this client: another build of the library does not match its IPC calls.
+  for aurora_link in bin32:ubuntu12_32 bin64:ubuntu12_64 sdk32:linux32 sdk64:linux64; do
    aurora_target="$AURORA_STEAM_ROOT/${aurora_link#*:}"
    [ -d "$aurora_target" ] || continue
    aurora_alias="$HOME/.steam/${aurora_link%%:*}"
@@ -191,6 +190,9 @@ exec "$AURORA_USERPAGES_LAUNCHER" 4k /bin/bash -c '
     ln -sT -- "$aurora_target" "$aurora_alias" || [ "$aurora_alias" -ef "$aurora_target" ]
    fi
   done
+  if [ ! -r "$HOME/.steam/sdk64/steamclient.so" ]; then
+   printf "Warning: %s/.steam/sdk64/steamclient.so does not resolve; x86_64/FEX games need linux64/steamclient.so\n" "$HOME" >&2
+  fi
   # Steam registers its Vulkan overlay layer for i386 and x86_64 only. Register the arm64 build for native
   # arm64 games (Proton aarch64, FEX ARM64EC): enable_environment keeps it out of everything Steam did not start.
   aurora_overlay="$AURORA_STEAM_ROOT/steamrtarm64/steamoverlayvulkanlayer.so"
