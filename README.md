@@ -147,7 +147,8 @@ after a self-update.
 
     steam-native4k
 
-Diagnostics go to `~/.local/state/aurora-steam-native4k/console.log`. Set
+Diagnostics go to `~/.local/state/aurora-steam-native4k/console.log`. A start
+that finds more than 8 MiB there keeps the last 8 MiB in `console.log.1`. Set
 `AURORA_STEAM_BETA=publicbeta` to opt in to the beta client channel at launch.
 Stop the client with `steam -shutdown` (or the Steam menu) rather than killing it.
 
