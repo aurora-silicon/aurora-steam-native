@@ -138,8 +138,25 @@ fi
 # pressure-vessel resets SIGPIPE and would die on its next diagnostic write.
 # Keep both inherited streams on an owned regular file across every restart.
 AURORA_STEAM_CONSOLE_LOG=${AURORA_STEAM_CONSOLE_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/aurora-steam-native4k/console.log}
+# Only the log is private. Steam and its games get the caller's umask back:
+# under 077, no other user could read a shared library they install into.
+aurora_umask=$(umask)
 umask 077
 mkdir -p -- "$(dirname -- "$AURORA_STEAM_CONSOLE_LOG")"
+# Every start appends to the log. Past 8 MiB, keep its end in console.log.1 and
+# empty it in place: a client that is already running (this start may only hand
+# it a steam:// link) still appends to this file, so it must not be renamed.
+# If the disk is too full for the copy, emptying the log matters more.
+aurora_log_limit=$((8 * 1024 * 1024))
+if [ -f "$AURORA_STEAM_CONSOLE_LOG" ] &&
+   [ "$(stat -Lc %s -- "$AURORA_STEAM_CONSOLE_LOG")" -gt "$aurora_log_limit" ]; then
+ { rm -f -- "$AURORA_STEAM_CONSOLE_LOG.1" &&
+   tail -c "$aurora_log_limit" -- "$AURORA_STEAM_CONSOLE_LOG" > "$AURORA_STEAM_CONSOLE_LOG.1"; } ||
+  rm -f -- "$AURORA_STEAM_CONSOLE_LOG.1" || true
+ : > "$AURORA_STEAM_CONSOLE_LOG"
+fi
+[ -e "$AURORA_STEAM_CONSOLE_LOG" ] || : > "$AURORA_STEAM_CONSOLE_LOG"
+umask "$aurora_umask"
 exec >> "$AURORA_STEAM_CONSOLE_LOG" 2>&1
 # Vendor steam.sh documents exit42 as an explicit request to restart.
 # Keep the parent and every requested restart inside this inherited4K tree.

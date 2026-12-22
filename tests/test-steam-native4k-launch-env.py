@@ -54,6 +54,7 @@ class LaunchEnvironment(unittest.TestCase):
                                 " echo \"proton_nvapi=${PROTON_ENABLE_NVAPI-<unset>}\";"
                                 " echo \"vkd3d_config=${VKD3D_CONFIG-<unset>}\";"
                                 " echo \"launcher=${AURORA_USERPAGES_LAUNCHER-<unset>}\";"
+                                " echo \"umask=$(umask)\";"
                                 " echo \"launcher_preload=${LD_PRELOAD-<unset>}\"; } > \"$REPORT\"\n"
                                 "shift\nexec \"$@\"\n")
             launcher.chmod(0o755)
@@ -340,6 +341,79 @@ class LaunchEnvironment(unittest.TestCase):
         self.assertEqual(neg_optout["vkd3d_config"], "no_force_host_cached")
         kill_optout, _, _, _ = self.run_loop(extra_env={"AURORA_VKD3D_FORCE_HOST_CACHED": "0"})
         self.assertEqual(kill_optout["vkd3d_config"], "<unset>")
+
+
+    LOG_LIMIT = 8 * 1024 * 1024
+
+    def run_with_log(self, content=None, extra_env=None, before=None):
+        """Run the loop on a log that outlives it; returns the values and the log's path."""
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        log = Path(state.name) / "aurora-steam-native4k/console.log"
+        if content is not None:
+            log.parent.mkdir(mode=0o700)
+            log.touch(mode=0o600)
+            log.write_bytes(content)
+        if before:
+            before(log)
+        values, _, _, _ = self.run_loop(extra_env={"AURORA_STEAM_CONSOLE_LOG": str(log), **(extra_env or {})})
+        return values, log
+
+    def test_steam_keeps_the_callers_umask_and_the_log_stays_private(self):
+        for mask in (0o022, 0o002, 0o027):
+            with self.subTest(umask=oct(mask)), tempfile.TemporaryDirectory() as home:
+                caller = os.umask(mask)
+                try:
+                    values, log = self.run_with_log(extra_env={"HOME": home})
+                finally:
+                    os.umask(caller)
+                self.assertEqual(int(values["umask"], 8), mask)
+                self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(log.parent.stat().st_mode & 0o777, 0o700)
+                # A directory made next to the client gets the caller's mode too.
+                self.assertEqual((Path(home) / ".steam").stat().st_mode & 0o777, 0o777 & ~mask)
+
+    def test_small_log_is_appended_to(self):
+        _, log = self.run_with_log(b"earlier session\n")
+        self.assertTrue(log.read_bytes().startswith(b"earlier session\n"))
+        self.assertIn(b"Aurora native Steam parent_pid=", log.read_bytes())
+        self.assertFalse(log.with_name("console.log.1").exists())
+
+    def test_large_log_is_cut_to_its_end(self):
+        def stale(log):
+            log.with_name("console.log.1").write_bytes(b"two sessions ago")
+            log.with_name("console.log.1").chmod(0o644)
+        _, log = self.run_with_log(b"oldest\n" + b"x" * (2 * self.LOG_LIMIT) + b"\nnewest\n", before=stale)
+        previous = log.with_name("console.log.1")
+        self.assertEqual(previous.stat().st_size, self.LOG_LIMIT)
+        self.assertTrue(previous.read_bytes().endswith(b"x\nnewest\n"))
+        self.assertEqual(previous.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(b"newest", log.read_bytes())
+        self.assertIn(b"Aurora native Steam parent_pid=", log.read_bytes())
+        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+
+    def test_running_client_keeps_writing_to_the_cut_log(self):
+        # A steam:// link starts the loop again while the first client still has the log open.
+        streams = []
+        def client(log):
+            streams.append(open(log, "ab", buffering=0))
+            self.addCleanup(streams[0].close)
+        _, log = self.run_with_log(b"x" * (self.LOG_LIMIT + 1), before=client)
+        streams[0].write(b"still running\n")
+        self.assertTrue(log.read_bytes().endswith(b"still running\n"))
+        self.assertLess(log.stat().st_size, 4096)
+
+    def test_large_log_is_emptied_when_its_end_cannot_be_kept(self):
+        def blocked(log):
+            log.with_name("console.log.1").mkdir()
+        values, log = self.run_with_log(b"x" * (self.LOG_LIMIT + 1), before=blocked)
+        self.assertIn("args", values)
+        self.assertLess(log.stat().st_size, 4096)
+
+    def test_log_can_be_a_device(self):
+        values, _, _, _ = self.run_loop(extra_env={"AURORA_STEAM_CONSOLE_LOG": os.devnull})
+        self.assertIn("args", values)
+        self.assertFalse(Path(os.devnull + ".1").exists())
 
 
 if __name__ == "__main__":
