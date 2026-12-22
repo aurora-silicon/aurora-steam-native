@@ -6,6 +6,7 @@ import importlib.util
 import io
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,13 @@ def add_proc(proc_root, pid, ppid, comm, threads, state="S"):
         td = tdir / str(tid)
         td.mkdir(exist_ok=True)
         (td / "comm").write_text(f"{tcomm}\n")
+
+
+def catches_signal(pid, number):
+    """Whether the process has a handler for the signal (SigCgt in /proc/PID/status)."""
+    status = Path(f"/proc/{pid}/status").read_text()
+    mask = next(line.split()[1] for line in status.splitlines() if line.startswith("SigCgt:"))
+    return bool(int(mask, 16) >> (number - 1) & 1)
 
 
 class CorePinnerTest(unittest.TestCase):
@@ -202,7 +210,13 @@ class CorePinnerTest(unittest.TestCase):
                     stderr=subprocess.PIPE,
                     text=True,
                 ) as pinner:
-                    time.sleep(0.2)
+                    # A signal sent before the pinner has its handler ends it with -15.
+                    deadline = time.monotonic() + 10
+                    while not catches_signal(pinner.pid, signal.SIGTERM):
+                        self.assertIsNone(pinner.poll())
+                        self.assertLess(time.monotonic(), deadline, "the pinner never handled SIGTERM")
+                        time.sleep(0.01)
+                    time.sleep(0.05)
                     t0 = time.monotonic()
                     pinner.terminate()
                     _, stderr = pinner.communicate(timeout=2.0)
