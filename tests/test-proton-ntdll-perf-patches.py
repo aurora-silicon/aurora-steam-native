@@ -86,6 +86,29 @@ class TestProtonNtdllPerfPatches(unittest.TestCase):
         spin = (PROTON_DIR / "wine-arm64-alert-adaptive-spin.patch").read_text(encoding="utf-8")
         self.assertIn("if (expected == 0 && timeout && !timeout->QuadPart)\n+        {", spin)
 
+    def test_slim_dispatcher_context_updates(self):
+        slim = (PROTON_DIR / "wine-arm64-slim-syscall-dispatcher.patch").read_text(encoding="utf-8")
+        new = "\n".join(line[1:] for line in slim.splitlines() if line[:1] in ("+", " "))
+        body = new[new.index("nt_set_context_thread( HANDLE"):new.index("nt_get_context_thread( HANDLE")]
+
+        # SIGUSR1 saves the live registers over the frame until fp_saved is set, so
+        # every FP update, full or partial, must save before the first copy.
+        save = "if (!frame->fp_saved && (flags & FP_CONTEXT_MASK))\n        save_current_volatile_fpu( frame );"
+        self.assertIn(save, body)
+        self.assertLess(body.index(save), body.index("memcpy( frame->x, context->X"))
+        self.assertNotIn("frame->fp_saved = 1", body)
+
+        # Only the asm routine that usr1_handler can finish may save from C.
+        helper = new[new.index("static void save_current_volatile_fpu("):]
+        helper = helper[:helper.index("\n}\n")]
+        self.assertIn('"bl " __ASM_LOCAL_LABEL("save_syscall_frame_fp")', helper)
+        self.assertIn('"x11", "x30", "memory"', helper)
+        self.assertNotIn("stp q", helper)
+
+        # The fast return does not reload x20-x28.
+        self.assertIn("if (flags & CONTEXT_INTEGER) flags |= RESTORE_FLAGS_NONVOLATILE;\n"
+                      "    frame->restore_flags |= flags & ~CONTEXT_INTEGER;", body)
+
     def test_ge11_9_queue_releases_entries_after_accounting(self):
         patch = (PROTON_DIR / "ge-proton11-9/wine-arm64-futex-queue-fast-wake.patch").read_text()
         added = "\n".join(line[1:] for line in patch.splitlines() if line.startswith("+"))

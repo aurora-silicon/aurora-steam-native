@@ -65,6 +65,17 @@ updates never zero the unrequested bank. C callers and signal handlers
 without zeroing live registers, while `NtGetContextThread` and
 `NtSetContextThread` remain default-visibility exports in `ntdll.so`.
 
+`fp_saved` must be set before anything changes the FP state in the frame.
+While it is 0, `SIGUSR1` (thread suspend) saves the live registers there, so
+`nt_set_context_thread` saves them first even when a full context replaces
+them all. This covers `NtContinue`, `NtRaiseException` and APC delivery, which
+call it from C. C code must save through `save_syscall_frame_fp`:
+`usr1_handler` can finish that routine if the signal lands inside it.
+
+The normal return skips `x20..x28` because C functions preserve them. A
+`CONTEXT_INTEGER` update changes them in the frame, so it sets
+`RESTORE_FLAGS_NONVOLATILE` to force the full return.
+
 ### Thread alerts, `WaitOnAddress`, and adaptive spin
 `wine-arm64-alert-futex.patch` replaces the 2-state alert futex with a
 3-state protocol (`swpal` on ARMv8.2+) so `NtAlertThreadByThreadId` only

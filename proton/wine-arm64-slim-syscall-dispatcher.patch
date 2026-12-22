@@ -26,14 +26,30 @@ zeroing live banks.
 Keep Wine's own context copies so this also applies on GE-Proton11-9,
 which only defines the full floating-point context flag.
 
+Set fp_saved before nt_set_context_thread changes the FP state in the
+frame. Otherwise a SIGUSR1 during NtContinue, NtRaiseException or APC
+delivery saves the live registers over the new context. C callers use the
+same save routine, which usr1_handler can finish when it is interrupted.
+
+Take the full return after a CONTEXT_INTEGER update, since the fast
+return only reloads x18 and x19.
+
 Signed-off-by: AxxzyWasTaken <axxzytte@gmail.com>
 ---
 
 diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
-index 82c1f02..5090fe1 100644
+index 82c1f02..29b7ad8 100644
 --- a/dlls/ntdll/unix/signal_arm64.c
 +++ b/dlls/ntdll/unix/signal_arm64.c
-@@ -207,12 +207,13 @@ struct syscall_frame
+@@ -194,6 +194,7 @@ C_ASSERT( offsetof(struct callback_stack_layout, sp) == 0x20 );
+ C_ASSERT( sizeof(struct callback_stack_layout) == 0x30 );
+ 
+ #define RESTORE_FLAGS_EMULATION  0x00010000
++#define RESTORE_FLAGS_NONVOLATILE 0x00020000  /* x19-x28 changed, skip the fast return */
+ 
+ struct syscall_frame
+ {
+@@ -207,12 +208,13 @@ struct syscall_frame
      struct syscall_frame *prev_frame;     /* 110 */
      void                 *syscall_cfa;    /* 118 */
      ULONG                 syscall_id;     /* 120 */
@@ -48,7 +64,7 @@ index 82c1f02..5090fe1 100644
  C_ASSERT( sizeof( struct syscall_frame ) == 0x330 );
  
  
-@@ -285,6 +286,52 @@ static BOOL save_fpu( NEON128 vregs[32], ULONG *fpcr, ULONG *fpsr, const ucontex
+@@ -285,6 +287,36 @@ static BOOL save_fpu( NEON128 vregs[32], ULONG *fpcr, ULONG *fpsr, const ucontex
  #endif
  }
  
@@ -72,36 +88,20 @@ index 82c1f02..5090fe1 100644
 +#define FP_CONTEXT_MASK CONTEXT_FLOATING_POINT
 +#endif
 +
++/* Save the live volatile FP state from C code. This shares the dispatcher's
++ * routine because usr1_handler can finish that one if SIGUSR1 interrupts it. */
 +static void save_current_volatile_fpu( struct syscall_frame *frame )
 +{
-+    ULONG64 fpcr, fpsr;
++    register struct syscall_frame *x19 __asm__("x19") = frame;
 +
-+    __asm__ volatile( "mrs %0, fpcr\n\t"
-+                      "mrs %1, fpsr\n\t"
-+                      "stp q0,  q1,  [%2, #0x000]\n\t"
-+                      "stp q2,  q3,  [%2, #0x020]\n\t"
-+                      "stp q4,  q5,  [%2, #0x040]\n\t"
-+                      "stp q6,  q7,  [%2, #0x060]\n\t"
-+                      "stp q16, q17, [%2, #0x100]\n\t"
-+                      "stp q18, q19, [%2, #0x120]\n\t"
-+                      "stp q20, q21, [%2, #0x140]\n\t"
-+                      "stp q22, q23, [%2, #0x160]\n\t"
-+                      "stp q24, q25, [%2, #0x180]\n\t"
-+                      "stp q26, q27, [%2, #0x1a0]\n\t"
-+                      "stp q28, q29, [%2, #0x1c0]\n\t"
-+                      "stp q30, q31, [%2, #0x1e0]\n\t"
-+                      : "=&r"(fpcr), "=&r"(fpsr)
-+                      : "r"(frame->v)
-+                      : "memory" );
-+    frame->fpcr = fpcr;
-+    frame->fpsr = fpsr;
-+    frame->fp_saved = 1;
++    __asm__ volatile( "bl " __ASM_LOCAL_LABEL("save_syscall_frame_fp")
++                      : : "r"(x19) : "x11", "x30", "memory" );
 +}
 +
  
  /***********************************************************************
   *           restore_fpu
-@@ -412,7 +459,8 @@ void *get_wow_context( CONTEXT *context )
+@@ -412,7 +444,8 @@ void *get_wow_context( CONTEXT *context )
   *              NtSetContextThread  (NTDLL.@)
   *              ZwSetContextThread  (NTDLL.@)
   */
@@ -111,26 +111,27 @@ index 82c1f02..5090fe1 100644
  {
      struct syscall_frame *frame = get_syscall_frame();
      NTSTATUS ret = STATUS_SUCCESS;
-@@ -427,6 +475,10 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
+@@ -427,6 +460,11 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
          if (ret || !self) return ret;
      }
  
-+    /* Preserve the other bank before Wine copies a partial context. */
-+    if (!frame->fp_saved && (flags & FP_CONTEXT_MASK) && !(flags & CONTEXT_FLOATING_POINT))
++    /* Set fp_saved before changing the FP state in the frame, even for a full
++     * context: until then SIGUSR1 saves the live registers over the new ones. */
++    if (!frame->fp_saved && (flags & FP_CONTEXT_MASK))
 +        save_current_volatile_fpu( frame );
 +
      if (flags & CONTEXT_INTEGER)
      {
          memcpy( frame->x, context->X, sizeof(context->X[0]) * 18 );
-@@ -453,6 +505,7 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
-     {
+@@ -454,6 +492,7 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
          frame->x[18] = context->X[18];
      }
-+    if (flags & CONTEXT_FLOATING_POINT) frame->fp_saved = 1;
      if (flags & CONTEXT_DEBUG_REGISTERS) FIXME( "debug registers not supported\n" );
++    if (flags & CONTEXT_INTEGER) flags |= RESTORE_FLAGS_NONVOLATILE;
      frame->restore_flags |= flags & ~CONTEXT_INTEGER;
      return STATUS_SUCCESS;
-@@ -463,7 +516,8 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
+ }
+@@ -463,7 +502,8 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
   *              NtGetContextThread  (NTDLL.@)
   *              ZwGetContextThread  (NTDLL.@)
   */
@@ -140,7 +141,7 @@ index 82c1f02..5090fe1 100644
  {
      struct syscall_frame *frame = get_syscall_frame();
      DWORD needed_flags = context->ContextFlags & ~CONTEXT_ARM64;
-@@ -475,6 +529,9 @@ NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
+@@ -475,6 +515,9 @@ NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
          if (ret || !self) return ret;
      }
  
@@ -150,7 +151,7 @@ index 82c1f02..5090fe1 100644
      if (needed_flags & CONTEXT_INTEGER)
      {
          memcpy( context->X, frame->x, sizeof(context->X[0]) * 18 );
-@@ -1374,7 +1431,7 @@ static void save_syscall_entry_frame( ucontext_t *sigcontext )
+@@ -1374,7 +1417,7 @@ static void save_syscall_entry_frame( ucontext_t *sigcontext )
      frame->cpsr = PSTATE_sig(sigcontext) & cpsr_user_mask;
      frame->restore_flags = 0;
      frame->syscall_id = REGn_sig( 8, sigcontext );
@@ -159,7 +160,7 @@ index 82c1f02..5090fe1 100644
  
      REGn_sig( 11, sigcontext ) = frame->sp;
      SP_sig(sigcontext) = (ULONG_PTR)frame;
-@@ -1396,6 +1453,8 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+@@ -1396,6 +1439,8 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
      extern const ULONG_PTR __wine_syscall_dispatcher_user_stack;
      extern const ULONG_PTR __wine_unix_call_dispatcher_kernel_stack_ptr;
      extern const ULONG_PTR __wine_unix_call_dispatcher_user_stack;
@@ -168,7 +169,7 @@ index 82c1f02..5090fe1 100644
  
      if (ntdll_get_thread_data()->system_thread)
      {
-@@ -1423,6 +1482,12 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+@@ -1423,6 +1468,12 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
          struct syscall_frame *frame = get_syscall_frame();
          PC_sig(sigcontext) = frame->pc;
      }
@@ -181,7 +182,7 @@ index 82c1f02..5090fe1 100644
  
      if ((chpe = NtCurrentTeb()->ChpeV2CpuAreaInfo) && chpe->SuspendDoorbell &&
               (chpe->InSimulation || chpe->InSyscallCallback))
-@@ -1437,6 +1502,7 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+@@ -1437,6 +1488,7 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
      }
      else if (is_inside_syscall( SP_sig(sigcontext) ))
      {
@@ -189,7 +190,7 @@ index 82c1f02..5090fe1 100644
          context.ContextFlags = CONTEXT_FULL | CONTEXT_ARM64_X18 | CONTEXT_EXCEPTION_REQUEST;
          NtGetContextThread( GetCurrentThread(), &context );
          wait_suspend( &context );
-@@ -1466,6 +1532,8 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+@@ -1466,6 +1518,8 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
      if (!is_inside_syscall( SP_sig(sigcontext) )) return;
      if (!frame) return;
  
@@ -198,7 +199,7 @@ index 82c1f02..5090fe1 100644
      if (is_emulated_code( frame->pc ))
      {
          CONTEXT *user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT)) & ~15);
-@@ -1703,6 +1771,7 @@ __ASM_GLOBAL_FUNC( signal_start_thread,
+@@ -1703,6 +1757,7 @@ __ASM_GLOBAL_FUNC( signal_start_thread,
                     "sub x4, sp, #0x330\n\t"     /* sizeof(struct syscall_frame) */
                     "str x4, [x3, #0x378]\n\t"   /* thread_data->syscall_frame */
                     "1:\tstr wzr, [x4, #0x10c]\n\t" /* frame->restore_flags */
@@ -206,7 +207,7 @@ index 82c1f02..5090fe1 100644
                     "stp xzr, x5, [x4, #0x110]\n\t" /* frame->prev_frame,syscall_cfa */
                     /* switch to kernel stack */
                     "mov sp, x4\n\t"
-@@ -1726,27 +1795,12 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+@@ -1726,27 +1781,12 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                     "stp x9, x11, [x10, #0xf0]\n\t"
                     "mrs x12, NZCV\n\t"
                     "stp x30, x12, [x10, #0x100]\n\t"
@@ -236,7 +237,7 @@ index 82c1f02..5090fe1 100644
                     /* switch to kernel stack */
                     "mov sp, x10\n\t"
                     /* we're now on the kernel stack, stitch unwind info with previous frame */
-@@ -1764,17 +1818,17 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+@@ -1764,17 +1804,17 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                     __ASM_CFI(".cfi_offset 27, -0x70\n\t")
                     __ASM_CFI(".cfi_offset 28, -0x68\n\t")
                     __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_kernel_stack") ":\n\t"
@@ -263,7 +264,7 @@ index 82c1f02..5090fe1 100644
                     "subs x9, x9, #64\n\t"
                     "bls 2f\n\t"
                     "sub sp, sp, x9\n\t"
-@@ -1784,13 +1838,25 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+@@ -1784,13 +1824,25 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                     "ldr x10, [x11, x9]\n\t"
                     "str x10, [sp, x9]\n\t"
                     "cbnz x9, 1b\n"
@@ -293,7 +294,7 @@ index 82c1f02..5090fe1 100644
                     __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") ":\n\t"
                     "ldr w16, [sp, #0x10c]\n\t"  /* frame->restore_flags */
                     "tbz x16, #16, 1f\n\t"       /* RESTORE_FLAGS_EMULATION */
-@@ -1840,27 +1906,26 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+@@ -1840,27 +1892,26 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                     "1:\tldp x16, x17, [sp, #0x100]\n\t"
                     "msr NZCV, x17\n\t"
                     "ldp x30, x17, [sp, #0xf0]\n\t"
@@ -328,13 +329,14 @@ index 82c1f02..5090fe1 100644
  
                     __ASM_LOCAL_LABEL("trace_syscall_ret") ":\n\t"
                     "mov x21, x0\n\t"            /* retval */
-@@ -1880,6 +1945,67 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher_return,
+@@ -1880,6 +1931,68 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher_return,
                     "cbnz x11, " __ASM_LOCAL_LABEL("trace_syscall_ret") "\n\t"
                     "b " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") )
  
 +/* Save live volatile FP/NEON registers and FPCR/FPSR into frame (x19) before C
 + * code runs for direct NtGetContextThread / NtSetContextThread / trace_syscall
-+ * entries, while preserving the exported default-visibility symbols in ntdll.so. */
++ * entries, while preserving the exported default-visibility symbols in ntdll.so.
++ * C callers go through save_current_volatile_fpu(). Only x11 is clobbered. */
 +__ASM_BLOCK_BEGIN(save_syscall_frame_fp)
 +asm( ".text\n\t"
 +     ".align 4\n"
@@ -396,7 +398,7 @@ index 82c1f02..5090fe1 100644
  
  /***********************************************************************
   *           __wine_unix_call_dispatcher
-@@ -1901,6 +2027,7 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
+@@ -1901,6 +2014,7 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                     "stp x30, x9, [x10, #0xf0]\n\t"
                     "mrs x9, NZCV\n\t"
                     "stp x30, x9, [x10, #0x100]\n\t"
@@ -404,7 +406,7 @@ index 82c1f02..5090fe1 100644
                     /* switch to kernel stack */
                     "mov sp, x10\n\t"
                     /* we're now on the kernel stack, stitch unwind info with previous frame */
-@@ -1942,5 +2069,9 @@ __ASM_GLOBAL_POINTER( __ASM_NAME("__wine_unix_call_dispatcher_kernel_stack_ptr")
+@@ -1942,5 +2056,9 @@ __ASM_GLOBAL_POINTER( __ASM_NAME("__wine_unix_call_dispatcher_kernel_stack_ptr")
                        __ASM_LOCAL_LABEL("__wine_unix_call_dispatcher_kernel_stack") )
  __ASM_GLOBAL_POINTER( __ASM_NAME("__wine_unix_call_dispatcher_user_stack"),
                        __ASM_LOCAL_LABEL("__wine_unix_call_dispatcher_user_stack") )
