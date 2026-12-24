@@ -1,0 +1,24 @@
+name: Yield backoff tests
+
+on:
+  pull_request:
+    paths:
+      - proton/guarded-proton-source-lock.json
+      - proton/wine-arm64-yield-spin-backoff.patch
+      - tests/test-proton-ntdll-perf-patches.py
+      - tests/test-yield-spin-backoff.py
+      - .github/workflows/yield-spin-backoff.yml
+
+permissions:
+  contents: read
+
+jobs:
+  yield-backoff:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 tests/test-yield-spin-backoff.py -v
+      - run: python3 tests/test-proton-ntdll-perf-patches.py -v

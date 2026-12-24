@@ -238,6 +238,10 @@ quiet CPU. Scheduler contention can already throttle the baseline. This
 measurement covers the Unix loop only and needs separate validation under
 the target runtime.
 
+`tests/test-yield-spin-backoff.py` needs no Wine tree and runs in CI. It compiles
+`NtYieldExecution()` from the patch and checks how late a caller notices the end
+of waits from 0.1 to 33 ms, and that an idle thread still gets to the long sleep.
+
 ## Running the verification test
 
 Compile `proton/ntdll-arm64-perf-test.c` with llvm-mingw for x86_64 (ARM64EC
