@@ -62,6 +62,17 @@ def catches_signal(pid, number):
     return bool(int(mask, 16) >> (number - 1) & 1)
 
 
+# Runs the pinner as a program, with the CPUs of another folder: PINNER CPUS ARGUMENTS...
+RUN_WITH_CPUS = """
+import importlib.machinery, importlib.util, pathlib, sys
+loader = importlib.machinery.SourceFileLoader("aurora_core_pinner", sys.argv[1])
+pinner = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(pinner)
+pinner.run_pinner.__kwdefaults__["sysfs_cpu_root"] = pathlib.Path(sys.argv[2])
+sys.exit(pinner.main(sys.argv[3:]))
+"""
+
+
 class CorePinnerTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -202,10 +213,15 @@ class CorePinnerTest(unittest.TestCase):
                 self.assertEqual(pinner.returncode, 0, stderr)
 
     def test_pinner_exits_immediately_on_sigterm_during_long_sleep(self):
+        # With only one kind of CPU, as on most build machines, the pinner has nothing to do and ends before it handles signals.
+        freqs = {c: 4380000 for c in range(12)}
+        freqs.update({c: 4608000 for c in range(12, 18)})
+        cpus = make_sysfs_cpus(self.root / "hetero", freqs)
         with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"]) as parent:
             try:
                 with subprocess.Popen(
-                    [sys.executable, "-B", str(PINNER), str(parent.pid), "--poll-idle", "10.0", "--poll-active", "10.0"],
+                    [sys.executable, "-B", "-c", RUN_WITH_CPUS, str(PINNER), str(cpus), str(parent.pid), "--poll-idle", "10.0",
+                     "--poll-active", "10.0"],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
