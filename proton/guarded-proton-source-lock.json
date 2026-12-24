@@ -33,7 +33,7 @@
   },
   "yield_backoff": {
     "path": "proton/wine-arm64-yield-spin-backoff.patch",
-    "public_patch_sha256": "0f95441b879a59f57769fa5aea9977f2db85c33a004c5b3eb558e7f13a3ff83e"
+    "public_patch_sha256": "317a17e0ca2b35919707b796183b0759af364f4fca2d232e843e7f3a86d18377"
   },
   "fex": {
     "repo": "https://github.com/FEX-Emu/FEX",

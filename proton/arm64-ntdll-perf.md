@@ -100,9 +100,13 @@ therefore spend a core on three system calls per iteration.
 tracks its own streak and Wine monotonic timestamp. The first 32 calls keep
 Wine's original yield and return status, with one extra clock read and no
 sleep. A gap of at least 100 µs starts a new streak. For shorter gaps the
-requested sleeps are 50 µs on calls 33–36, 200 µs on 37–40, 500 µs on 41–48,
-and 1 ms thereafter. The counter saturates. Actual wakeup time depends on
-the scheduler.
+requested sleep is 50 µs on calls 33–1032 and 1 ms thereafter. The counter
+saturates. Actual wakeup time depends on the scheduler.
+
+The caller may be waiting for a lock, or for a job that the current frame
+needs, and it only notices the end of that wait after the sleep. With the
+usual timer slack, 1000 sleeps of 50 µs take about 0.1 s, longer than a frame
+of any playable game. Only a thread that is really idle gets to the long sleep.
 
 A completed sleep returns `STATUS_SUCCESS` and timestamps the wakeup so the
 sleep itself cannot reset the streak. An interrupted or failed sleep clears

@@ -118,12 +118,12 @@ static void check_policy(void)
     unsigned int before = yields;
     ticks += 1001;
     short_burst(NULL);
-    for (int i = 0; i < 1000; ++i)
+    for (int i = 0; i < 2000; ++i)
     {
         assert(NtDelayExecution(0, &zero) == STATUS_SUCCESS);
-        assert(requested == (i < 4 ? 50000 : i < 8 ? 200000 : i < 16 ? 500000 : 1000000));
+        assert(requested == (i < 1000 ? 50000 : 1000000));
     }
-    assert(sleeps == 1000 && yields == before + 32 && samples == 2 * yields);
+    assert(sleeps == 2000 && yields == before + 32 && samples == 2 * yields);
 
     /* Keep the parent saturated while a fresh thread uses its own budget. */
     uint64_t saved = ticks;
@@ -136,7 +136,7 @@ static void check_policy(void)
     assert(NtDelayExecution(0, &relative) == STATUS_SUCCESS);
     assert(NtDelayExecution(0, &absolute) == STATUS_SUCCESS);
     assert(NtDelayExecution(1, &zero) == STATUS_SUCCESS);
-    assert(sleeps == 1001 && yields == before + 2);
+    assert(sleeps == 2001 && yields == before + 2);
 
     ticks += 1000; /* a full window after waking rearms all 32 fast calls */
     short_burst(NULL);
@@ -144,7 +144,7 @@ static void check_policy(void)
     before = yields;
     interrupt_sleep = 1;
     assert(NtYieldExecution() == STATUS_NO_YIELD_PERFORMED);
-    assert(sleeps == 1003 && yields == before + 1);
+    assert(sleeps == 2003 && yields == before + 1);
     interrupt_sleep = 0;
     short_burst(NULL);
     puts("PASS: status, spacing, ramp, cap, thread isolation, timed waits, reset, EINTR");
