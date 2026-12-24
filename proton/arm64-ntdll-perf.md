@@ -100,9 +100,13 @@ therefore spend a core on three system calls per iteration.
 tracks its own streak and Wine monotonic timestamp. The first 32 calls keep
 Wine's original yield and return status, with one extra clock read and no
 sleep. A gap of at least 100 µs starts a new streak. For shorter gaps the
-requested sleeps are 50 µs on calls 33–36, 200 µs on 37–40, 500 µs on 41–48,
-and 1 ms thereafter. The counter saturates. Actual wakeup time depends on
-the scheduler.
+requested sleep is 50 µs on calls 33–1032 and 1 ms thereafter. The counter
+saturates. Actual wakeup time depends on the scheduler.
+
+The caller may be waiting for a lock, or for a job that the current frame
+needs, and it only notices the end of that wait after the sleep. With the
+usual timer slack, 1000 sleeps of 50 µs take about 0.1 s, longer than a frame
+of any playable game. Only a thread that is really idle gets to the long sleep.
 
 A completed sleep returns `STATUS_SUCCESS` and timestamps the wakeup so the
 sleep itself cannot reset the streak. An interrupted or failed sleep clears
@@ -233,6 +237,10 @@ thread CPU time against elapsed time for three seconds per path. Run it on a
 quiet CPU. Scheduler contention can already throttle the baseline. This
 measurement covers the Unix loop only and needs separate validation under
 the target runtime.
+
+`tests/test-yield-spin-backoff.py` needs no Wine tree and runs in CI. It compiles
+`NtYieldExecution()` from the patch and checks how late a caller notices the end
+of waits from 0.1 to 33 ms, and that an idle thread still gets to the long sleep.
 
 ## Running the verification test
 

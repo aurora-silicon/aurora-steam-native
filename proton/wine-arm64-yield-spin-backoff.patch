@@ -7,6 +7,8 @@ Polling threads can spend a core repeatedly asking the scheduler to yield
 when nothing else is runnable. Keep short bursts and internal wait yields
 on the original path. After 32 tight calls, replace the accounting and
 yield syscalls with a bounded sleep until the caller does other work.
+Keep it at 50 us for the first 1000 sleeps: the caller may be waiting for
+a lock or for the next job of a frame.
 
 Signed-off-by: DjDeveloperr <43033058+DjDeveloperr@users.noreply.github.com>
 ---
@@ -37,7 +39,7 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
  {
  #ifdef HAVE_SCHED_YIELD
  #ifdef RUSAGE_THREAD
-@@ -2493,6 +2490,45 @@
+@@ -2493,6 +2490,44 @@
  
  
  /******************************************************************
@@ -57,13 +59,12 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
 +        ++streak;
 +    else
 +    {
-+        struct timespec delay = { 0, 0 };
++        /* The caller may be waiting for a lock or for work within a frame and
++         * only notices the end when the sleep is over, so keep it short. Sleep
++         * longer after 1000 short sleeps (0.1 s) without any other work. */
++        struct timespec delay = { 0, streak < 1032 ? 50000 : 1000000 };
 +
-+        if (streak < 36) delay.tv_nsec = 50000;
-+        else if (streak < 40) delay.tv_nsec = 200000;
-+        else if (streak < 48) delay.tv_nsec = 500000;
-+        else delay.tv_nsec = 1000000;
-+        if (streak < 48) ++streak;
++        if (streak < 1032) ++streak;
 +
 +        /* A completed sleep already yielded. Exclude our delay from the
 +         * next gap and let an interrupted sleep fall through without retry. */
@@ -83,7 +84,7 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
   *		NtDelayExecution (NTDLL.@)
   */
  NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeout )
-@@ -2527,7 +2563,7 @@
+@@ -2527,7 +2562,7 @@
          NtQueryPerformanceCounter( &now, NULL );
          when += now.QuadPart;
  
@@ -92,7 +93,7 @@ diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
  
          for (;;)
          {
-@@ -2545,10 +2581,8 @@
+@@ -2545,10 +2580,8 @@
          timeout_t when = timeout->QuadPart, diff;
          LARGE_INTEGER now;
  
