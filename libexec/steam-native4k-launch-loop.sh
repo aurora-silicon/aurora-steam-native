@@ -241,7 +241,7 @@ AURORA_STEAM_CONSOLE_LOG=${AURORA_STEAM_CONSOLE_LOG:-${XDG_STATE_HOME:-$HOME/.lo
 # under 077, no other user could read a shared library they install into.
 aurora_umask=$(umask)
 umask 077
-mkdir -p -- "$(dirname -- "$AURORA_STEAM_CONSOLE_LOG")"
+mkdir -p -- "$(dirname -- "$AURORA_STEAM_CONSOLE_LOG")" || :
 # Every start appends to the log. Past 8 MiB, keep its end in console.log.1 and
 # empty it in place: a client that is already running (this start may only hand
 # it a steam:// link) still appends to this file, so it must not be renamed.
@@ -254,10 +254,16 @@ if [ -f "$AURORA_STEAM_CONSOLE_LOG" ] &&
   rm -f -- "$AURORA_STEAM_CONSOLE_LOG.1" || true
  : > "$AURORA_STEAM_CONSOLE_LOG"
 fi
-[ -e "$AURORA_STEAM_CONSOLE_LOG" ] || : > "$AURORA_STEAM_CONSOLE_LOG"
+[ -e "$AURORA_STEAM_CONSOLE_LOG" ] || : > "$AURORA_STEAM_CONSOLE_LOG" || :
 umask "$aurora_umask"
+# Steam is where a full disk gets its games removed, so it has to start on one.
+# Do without the log then, and let no message below end the launch.
+if ! echo "Compatibility tool mappings: ${STEAM_COMPAT_TOOL_MAPPINGS:-none, Steam chooses}" \
+      2>/dev/null >> "$AURORA_STEAM_CONSOLE_LOG"; then
+ echo "Warning: cannot write $AURORA_STEAM_CONSOLE_LOG, starting Steam without a log" >&2 || :
+ AURORA_STEAM_CONSOLE_LOG=/dev/null
+fi
 exec >> "$AURORA_STEAM_CONSOLE_LOG" 2>&1
-echo "Compatibility tool mappings: ${STEAM_COMPAT_TOOL_MAPPINGS:-none, Steam chooses}"
 # Steam sets nothing per game, and the client starts Proton itself. GE-Proton and
 # Aurora Proton run ~/.config/protonfixes/localfixes/<app ID>.py before that game,
 # so put the CPU limit there for Cyberpunk 2077 (1091500). It has to be a copy:
@@ -266,14 +272,14 @@ echo "Compatibility tool mappings: ${STEAM_COMPAT_TOOL_MAPPINGS:-none, Steam cho
 aurora_topology="$aurora_libexec/aurora-cpu-topology"
 aurora_fix="$HOME/.config/protonfixes/localfixes/1091500.py"
 if [ ! -r "$aurora_topology" ]; then
- echo "Warning: $aurora_topology is missing, Cyberpunk 2077 will see every CPU"
+ echo "Warning: $aurora_topology is missing, Cyberpunk 2077 will see every CPU" || :
 elif [ -L "$aurora_fix" ] ||
      { [ -e "$aurora_fix" ] && ! grep -qs "^# Managed by aurora-steam-native" -- "$aurora_fix"; }; then
- echo "Keeping your own $aurora_fix"
+ echo "Keeping your own $aurora_fix" || :
 elif ! cmp -s -- "$aurora_topology" "$aurora_fix"; then
  { mkdir -p -- "${aurora_fix%/*}" && cp -- "$aurora_topology" "$aurora_fix.$$" &&
    mv -f -- "$aurora_fix.$$" "$aurora_fix"; } ||
-  { rm -f -- "$aurora_fix.$$" || :; echo "Warning: cannot write $aurora_fix"; }
+  { rm -f -- "$aurora_fix.$$" || :; echo "Warning: cannot write $aurora_fix" || :; }
 fi
 # Vendor steam.sh documents exit42 as an explicit request to restart.
 # Keep the parent and every requested restart inside this inherited4K tree.
@@ -319,25 +325,25 @@ exec "$AURORA_USERPAGES_LAUNCHER" 4k /bin/bash -c '
    [ -d "$aurora_target" ] || continue
    aurora_alias="$HOME/.steam/${aurora_link%%:*}"
    if [ -L "$aurora_alias" ]; then
-    ln -sfT -- "$aurora_target" "$aurora_alias"
+    ln -sfT -- "$aurora_target" "$aurora_alias" || :
    elif [ -e "$aurora_alias" ]; then
-    printf "Warning: %s is not a symlink, leaving it unchanged\n" "$aurora_alias" >&2
+    printf "Warning: %s is not a symlink, leaving it unchanged\n" "$aurora_alias" >&2 || :
    else
     # An explicit AURORA_STEAM_ROOT can bypass the installer.
-    mkdir -p -- "$HOME/.steam"
-    ln -sT -- "$aurora_target" "$aurora_alias" || [ "$aurora_alias" -ef "$aurora_target" ]
+    mkdir -p -- "$HOME/.steam" || :
+    ln -sT -- "$aurora_target" "$aurora_alias" || :
    fi
   done
   if [ ! -r "$HOME/.steam/sdk64/steamclient.so" ]; then
-   printf "Warning: %s/.steam/sdk64/steamclient.so does not resolve; x86_64/FEX games need linux64/steamclient.so\n" "$HOME" >&2
+   printf "Warning: %s/.steam/sdk64/steamclient.so does not resolve; x86_64/FEX games need linux64/steamclient.so\n" "$HOME" >&2 || :
   fi
   # Steam registers its Vulkan overlay layer for i386 and x86_64 only. Register the arm64 build for native
   # arm64 games (Proton aarch64, FEX ARM64EC): enable_environment keeps it out of everything Steam did not start.
   aurora_overlay="$AURORA_STEAM_ROOT/steamrtarm64/steamoverlayvulkanlayer.so"
   aurora_layers="${XDG_DATA_HOME:-$HOME/.local/share}/vulkan/implicit_layer.d"
   if [ -r "$aurora_overlay" ] && [ ! -e "$aurora_layers/steamoverlay_arm64.json" ]; then
-   mkdir -p -- "$aurora_layers"
-   cat > "$aurora_layers/aurora-steamoverlay_arm64.json.tmp" <<AURORA_LAYER_EOF
+   if ! { mkdir -p -- "$aurora_layers" &&
+          cat > "$aurora_layers/aurora-steamoverlay_arm64.json.tmp" <<AURORA_LAYER_EOF &&
 {
 	"file_format_version" : "1.0.0",
 	"layer" : {
@@ -352,7 +358,9 @@ exec "$AURORA_USERPAGES_LAUNCHER" 4k /bin/bash -c '
 	}
 }
 AURORA_LAYER_EOF
-   mv -f -- "$aurora_layers/aurora-steamoverlay_arm64.json.tmp" "$aurora_layers/aurora-steamoverlay_arm64.json"
+          mv -f -- "$aurora_layers/aurora-steamoverlay_arm64.json.tmp" "$aurora_layers/aurora-steamoverlay_arm64.json"; }; then
+    echo "Warning: cannot register the ARM64 Steam overlay layer" >&2 || :
+   fi
   fi
   # The native capture library has private entry point names. Defer to
   # Steam if it registers the ARM64 layer itself after a client update.
@@ -385,13 +393,13 @@ with tempfile.TemporaryDirectory(dir=manifest.parent) as directory:
     os.replace(tmp, manifest)
 AURORA_FOSSILIZE_EOF
    then
-    echo "Warning: cannot register the ARM64 Steam pipeline caching layer" >&2
+    echo "Warning: cannot register the ARM64 Steam pipeline caching layer" >&2 || :
    fi
   elif [ -f "$aurora_manifest" ]; then
-   rm -f -- "$aurora_manifest" || echo "Warning: cannot remove stale $aurora_manifest" >&2
+   rm -f -- "$aurora_manifest" || echo "Warning: cannot remove stale $aurora_manifest" >&2 || :
   fi
-  printf "Aurora native Steam parent_pid=%s pages=4096 requested_restarts=%s\n" "$$" "$AURORA_RESTARTS" >&2
-  sha256sum "$AURORA_NATIVE_BINARY" >&2
+  printf "Aurora native Steam parent_pid=%s pages=4096 requested_restarts=%s\n" "$$" "$AURORA_RESTARTS" >&2 || :
+  sha256sum "$AURORA_NATIVE_BINARY" >&2 || :
   if [ -n "$AURORA_BETA" ]; then
    if aurora_client -beta "$AURORA_BETA" "$@"; then
     AURORA_STATUS=0
@@ -405,7 +413,7 @@ AURORA_FOSSILIZE_EOF
     AURORA_STATUS=$?
    fi
   fi
-  printf "Aurora native Steam exit_status=%s requested_restarts=%s\n" "$AURORA_STATUS" "$AURORA_RESTARTS" >&2
+  printf "Aurora native Steam exit_status=%s requested_restarts=%s\n" "$AURORA_STATUS" "$AURORA_RESTARTS" >&2 || :
   [ "$AURORA_STATUS" -eq 42 ] || exit "$AURORA_STATUS"
   [ "$AURORA_RESTARTS" -lt "$AURORA_RESTART_LIMIT" ] || { echo "Native Steam exhausted explicit restart requests" >&2; exit 42; }
   AURORA_RESTARTS=$((AURORA_RESTARTS+1))
