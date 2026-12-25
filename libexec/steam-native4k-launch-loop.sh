@@ -250,6 +250,23 @@ fi
 umask "$aurora_umask"
 exec >> "$AURORA_STEAM_CONSOLE_LOG" 2>&1
 echo "Compatibility tool mappings: ${STEAM_COMPAT_TOOL_MAPPINGS:-none, Steam chooses}"
+# Steam sets nothing per game, and the client starts Proton itself. GE-Proton and
+# Aurora Proton run ~/.config/protonfixes/localfixes/<app ID>.py before that game,
+# so put the CPU limit there for Cyberpunk 2077 (1091500). It has to be a copy:
+# Proton runs in a container without this directory. A file without our line is
+# the user's own fix and stays.
+aurora_topology="$aurora_libexec/aurora-cpu-topology"
+aurora_fix="$HOME/.config/protonfixes/localfixes/1091500.py"
+if [ ! -r "$aurora_topology" ]; then
+ echo "Warning: $aurora_topology is missing, Cyberpunk 2077 will see every CPU"
+elif [ -L "$aurora_fix" ] ||
+     { [ -e "$aurora_fix" ] && ! grep -qs "^# Managed by aurora-steam-native" -- "$aurora_fix"; }; then
+ echo "Keeping your own $aurora_fix"
+elif ! cmp -s -- "$aurora_topology" "$aurora_fix"; then
+ { mkdir -p -- "${aurora_fix%/*}" && cp -- "$aurora_topology" "$aurora_fix.$$" &&
+   mv -f -- "$aurora_fix.$$" "$aurora_fix"; } ||
+  { rm -f -- "$aurora_fix.$$" || :; echo "Warning: cannot write $aurora_fix"; }
+fi
 # Vendor steam.sh documents exit42 as an explicit request to restart.
 # Keep the parent and every requested restart inside this inherited4K tree.
 exec "$AURORA_USERPAGES_LAUNCHER" 4k /bin/bash -c '

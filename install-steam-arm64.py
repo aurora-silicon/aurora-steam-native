@@ -344,6 +344,8 @@ def install_launcher(root, prefix, home):
                  prefix / 'libexec/steam-native4k-launch-loop.sh', 0o755)
     install_file(HERE / 'libexec/aurora-core-pinner',
                  prefix / 'libexec/aurora-core-pinner', 0o755)
+    install_file(HERE / 'libexec/aurora-cpu-topology',
+                 prefix / 'libexec/aurora-cpu-topology', 0o755)
     bridge = [Path('libexec') / name for name in ('remote-play.so', 'remote-play-va.so')]
     if all((HERE / path).is_file() for path in bridge):
         for path in bridge:
