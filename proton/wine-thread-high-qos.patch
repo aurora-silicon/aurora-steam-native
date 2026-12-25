@@ -1,0 +1,117 @@
+From: DjDeveloperr <43033058+DjDeveloperr@users.noreply.github.com>
+Subject: [PATCH] ntdll: Honour HighQoS thread requests on Linux
+
+License: LGPL-2.1-or-later, matching dlls/ntdll/unix.
+
+SetThreadInformation( ThreadPowerThrottling ) is how a Windows thread asks
+for the performance cores, whatever its utilization. Wine accepts the
+request and drops it, so on a CPU with cores of different capacity such a
+thread still runs on the small cores when it sleeps often. Request the
+full minimum utilization clamp while execution speed throttling is turned
+off, and go back to the default clamp otherwise. Throttling itself
+(EcoQoS) stays unsupported.
+
+Signed-off-by: DjDeveloperr <43033058+DjDeveloperr@users.noreply.github.com>
+---
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index 823bee1..8ce3c6f 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -2023,6 +2023,59 @@ BOOL get_thread_times(int unix_pid, int unix_tid, LARGE_INTEGER *kernel_time, LA
+ #endif
+ }
+ 
++/***********************************************************************
++ *              set_thread_high_qos
++ *
++ * Windows runs a thread that turns execution speed throttling off (HighQoS)
++ * on the performance cores at a high clock. The closest Linux request is the
++ * minimum utilization clamp: a clamped thread does not fit a CPU of lower
++ * capacity, and the clamp counts only while the thread is runnable. It needs
++ * no privilege and leaves policy, nice value and affinity alone.
++ */
++static void set_thread_high_qos( HANDLE handle, BOOL enable )
++{
++#if defined(linux) && defined(__NR_sched_setattr)
++    /* Linux sched_setattr() ABI; the C library may not define it. */
++    struct
++    {
++        UINT   size;
++        UINT   sched_policy;
++        UINT64 sched_flags;
++        INT    sched_nice;
++        UINT   sched_priority;
++        UINT64 sched_runtime;
++        UINT64 sched_deadline;
++        UINT64 sched_period;
++        UINT   sched_util_min;
++        UINT   sched_util_max;
++    } attr = { sizeof(attr) };
++    int unix_pid = -1, unix_tid = -1;
++
++    if (handle == GetCurrentThread()) unix_tid = 0;
++    else
++    {
++        SERVER_START_REQ( get_thread_times )
++        {
++            req->handle = wine_server_obj_handle( handle );
++            if (!wine_server_call( req ))
++            {
++                unix_pid = reply->unix_pid;
++                unix_tid = reply->unix_tid;
++            }
++        }
++        SERVER_END_REQ;
++        if (unix_pid != getpid() || unix_tid == -1) return;
++    }
++
++    /* SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_UTIL_CLAMP_MIN */
++    attr.sched_flags = 0x08 | 0x10 | 0x20;
++    /* SCHED_CAPACITY_SCALE, the largest CPU; -1 goes back to the default */
++    attr.sched_util_min = enable ? 1024 : ~0u;
++    if (syscall( __NR_sched_setattr, unix_tid, &attr, 0 ))
++        WARN( "sched_setattr failed, errno %d\n", errno );
++#endif
++}
++
+ static void set_native_thread_name( HANDLE handle, const UNICODE_STRING *name )
+ {
+ #ifdef linux
+@@ -2641,7 +2694,21 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
+     case ThreadPowerThrottlingState:
+         if (length != sizeof(THREAD_POWER_THROTTLING_STATE)) return STATUS_INFO_LENGTH_MISMATCH;
+         if (!data) return STATUS_ACCESS_VIOLATION;
+-        FIXME( "ThreadPowerThrottling stub!\n" );
++        else
++        {
++            const THREAD_POWER_THROTTLING_STATE *state = data;
++
++            if (state->Version != THREAD_POWER_THROTTLING_CURRENT_VERSION ||
++                (state->ControlMask & ~THREAD_POWER_THROTTLING_VALID_FLAGS))
++            {
++                FIXME( "unsupported version %u mask %#x\n", state->Version, state->ControlMask );
++                return STATUS_SUCCESS;
++            }
++            if (state->StateMask & THREAD_POWER_THROTTLING_EXECUTION_SPEED)
++                FIXME( "throttling execution speed is not supported\n" );
++            set_thread_high_qos( handle, (state->ControlMask & ~state->StateMask) &
++                                         THREAD_POWER_THROTTLING_EXECUTION_SPEED );
++        }
+         return STATUS_SUCCESS;
+ 
+     case ThreadIdealProcessor:
+diff --git a/include/processthreadsapi.h b/include/processthreadsapi.h
+index c205824..18630fc 100644
+--- a/include/processthreadsapi.h
++++ b/include/processthreadsapi.h
+@@ -44,6 +44,10 @@ typedef struct _THREAD_POWER_THROTTLING_STATE
+     ULONG StateMask;
+ } THREAD_POWER_THROTTLING_STATE;
+ 
++#define THREAD_POWER_THROTTLING_CURRENT_VERSION 1
++#define THREAD_POWER_THROTTLING_EXECUTION_SPEED 0x1
++#define THREAD_POWER_THROTTLING_VALID_FLAGS     THREAD_POWER_THROTTLING_EXECUTION_SPEED
++
+ WINBASEAPI VOID WINAPI GetCurrentThreadStackLimits(ULONG_PTR *, ULONG_PTR *);
+ WINBASEAPI HRESULT WINAPI GetThreadDescription(HANDLE,PWSTR *);
+ WINBASEAPI HRESULT WINAPI SetThreadDescription(HANDLE,PCWSTR);
