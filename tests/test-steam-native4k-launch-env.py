@@ -448,6 +448,26 @@ echo "system_path=${SYSTEM_PATH-<unset>}"
         self.assertIn("args", values)
         self.assertFalse(Path(os.devnull + ".1").exists())
 
+    def test_full_disk_does_not_stop_the_launch(self):
+        # /dev/full fails every write with ENOSPC, as the log on a full disk does.
+        values, _, _, _ = self.run_loop(extra_env={"AURORA_STEAM_CONSOLE_LOG": "/dev/full"})
+        self.assertIn("args", values)
+
+    def test_large_log_that_cannot_be_emptied_does_not_stop_the_launch(self):
+        values, log = self.run_with_log(b"x" * (self.LOG_LIMIT + 1), before=lambda log: log.chmod(0o400))
+        self.assertIn("args", values)
+        self.assertEqual(log.stat().st_size, self.LOG_LIMIT + 1)
+
+    def test_failed_links_and_overlay_layer_do_not_stop_the_launch(self):
+        with tempfile.TemporaryDirectory() as home:
+            # Files where the directories should go: neither can be written.
+            (Path(home) / ".steam").write_text("")
+            (Path(home) / "vulkan").write_text("")
+            values, _, _, _ = self.run_loop(extra_env={"HOME": home, "XDG_DATA_HOME": home},
+                                            runtime_files=("steamoverlayvulkanlayer.so",))
+            self.assertIn("args", values)
+            self.assertIn("cannot register the ARM64 Steam overlay layer", values["_console_log"])
+
 
 if __name__ == "__main__":
     unittest.main()
