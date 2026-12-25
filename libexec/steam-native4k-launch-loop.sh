@@ -252,7 +252,7 @@ if [ -f "$AURORA_STEAM_CONSOLE_LOG" ] &&
  { rm -f -- "$AURORA_STEAM_CONSOLE_LOG.1" &&
    tail -c "$aurora_log_limit" -- "$AURORA_STEAM_CONSOLE_LOG" > "$AURORA_STEAM_CONSOLE_LOG.1"; } ||
   rm -f -- "$AURORA_STEAM_CONSOLE_LOG.1" || true
- : > "$AURORA_STEAM_CONSOLE_LOG"
+ : > "$AURORA_STEAM_CONSOLE_LOG" || :
 fi
 [ -e "$AURORA_STEAM_CONSOLE_LOG" ] || : > "$AURORA_STEAM_CONSOLE_LOG" || :
 umask "$aurora_umask"
