@@ -55,6 +55,7 @@ echo "system_path=${SYSTEM_PATH-<unset>}"
             launcher = root / "userpages"
             launcher.write_text("#!/bin/bash\n{ echo \"nofile=$(ulimit -Sn) $(ulimit -Hn)\";"
                                 " echo \"provider=${STEAM_COMPAT_GRAPHICS_PROVIDER-<unset>}\";"
+                                " echo \"proton_wayland=${PROTON_ENABLE_WAYLAND-<unset>}\";"
                                 " echo \"fex_profilestats=${FEX_PROFILESTATS-<unset>}\";"
                                 " echo \"fex_disabletelemetry=${FEX_DISABLETELEMETRY-<unset>}\";"
                                 " echo \"pv_locales=${PRESSURE_VESSEL_GENERATE_LOCALES-<unset>}\";"
@@ -328,6 +329,14 @@ echo "system_path=${SYSTEM_PATH-<unset>}"
             self.assertEqual((aliases / "bin64").read_text(), "keep")
             self.assertEqual(list((aliases / "sdk64").iterdir()), [])
             self.assertIn("sdk64 is not a symlink", values["_console_log"])
+
+    def test_proton_enable_wayland_defaults_on_and_preserves_caller_override(self):
+        default_values, _, _, _ = self.run_loop()
+        self.assertEqual(default_values["proton_wayland"], "1")
+        opt_out_values, _, _, _ = self.run_loop(extra_env={"PROTON_ENABLE_WAYLAND": "0"})
+        self.assertEqual(opt_out_values["proton_wayland"], "0")
+        empty_opt_out, _, _, _ = self.run_loop(extra_env={"PROTON_ENABLE_WAYLAND": ""})
+        self.assertEqual(empty_opt_out["proton_wayland"], "")
 
     def test_fex_profilestats_defaults_off_and_preserves_caller_override(self):
         default_values, _, _, _ = self.run_loop()
