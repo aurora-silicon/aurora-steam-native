@@ -65,6 +65,14 @@ AURORA_FEX_GRAPHICS_PROVIDER=${AURORA_FEX_GRAPHICS_PROVIDER:-/usr/share/guestos/
 if [ -z "${STEAM_COMPAT_GRAPHICS_PROVIDER:-}" ] && [ -r "$AURORA_FEX_GRAPHICS_PROVIDER" ]; then
  export STEAM_COMPAT_GRAPHICS_PROVIDER=$AURORA_FEX_GRAPHICS_PROVIDER
 fi
+# Present through Wine's Wayland driver by default, matching proton/aurora-proton.
+# Packaged Aurora Proton invokes GE-Proton's proton script directly without that
+# wrapper, so without this default Steam games fall back to XWayland (adding a
+# full-frame compositor copy, blocking KWin direct scanout and VRR, and missing
+# Aurora Play's StartupWMClass window matching). GE-Proton only activates the
+# Wayland backend when WAYLAND_DISPLAY is set; a caller or game launch option
+# opts out with PROTON_ENABLE_WAYLAND=0 (or PROTON_USE_WAYLAND=0).
+export PROTON_ENABLE_WAYLAND=${PROTON_ENABLE_WAYLAND-1}
 # Steam's FEX compatibility tool template enables ProfileStats=1 for MangoHud
 # FEX counters, allocating per-thread SHM stats and instrumenting every FEX
 # game by default. Keep it off unless the caller opts in with FEX_PROFILESTATS=1,
