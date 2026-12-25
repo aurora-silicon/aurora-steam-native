@@ -55,6 +55,7 @@ echo "system_path=${SYSTEM_PATH-<unset>}"
             launcher = root / "userpages"
             launcher.write_text("#!/bin/bash\n{ echo \"nofile=$(ulimit -Sn) $(ulimit -Hn)\";"
                                 " echo \"provider=${STEAM_COMPAT_GRAPHICS_PROVIDER-<unset>}\";"
+                                " echo \"pv_provider=${PRESSURE_VESSEL_GRAPHICS_PROVIDER-<unset>}\";"
                                 " echo \"fex_profilestats=${FEX_PROFILESTATS-<unset>}\";"
                                 " echo \"fex_disabletelemetry=${FEX_DISABLETELEMETRY-<unset>}\";"
                                 " echo \"pv_locales=${PRESSURE_VESSEL_GENERATE_LOCALES-<unset>}\";"
@@ -126,6 +127,12 @@ echo "system_path=${SYSTEM_PATH-<unset>}"
     def test_caller_choice_of_provider_wins(self):
         values, _, _, _ = self.run_loop(caller_provider="/elsewhere/graphics_provider.json")
         self.assertEqual(values["provider"], "/elsewhere/graphics_provider.json")
+
+    def test_pressure_vessel_provider_prevents_a_second_default(self):
+        provider = "/custom graphics"
+        values, _, _, _ = self.run_loop(extra_env={"PRESSURE_VESSEL_GRAPHICS_PROVIDER": provider})
+        self.assertEqual(values["pv_provider"], provider)
+        self.assertEqual(values["provider"], "<unset>")
 
     def test_absent_provider_leaves_steam_default(self):
         values, _, _, _ = self.run_loop(provider_exists=False)
