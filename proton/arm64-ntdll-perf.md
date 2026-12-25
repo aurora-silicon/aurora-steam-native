@@ -10,6 +10,7 @@ Proton builds (timekeeping, syscall dispatch, cooperative yields, thread alerts 
 |---|---|---|
 | `wine-arm64-el0-qpc.patch` | `dlls/ntdll/time.c`, `dlls/ntdll/ntdll.spec` | EL0 `cntvctss_el0`/`cntvct_el0` fast path for `RtlQueryPerformanceCounter`, shrink-wrapped leaf entry, and private `__wine_qpc_arm64_info` export (version 1) |
 | `wine-arm64-slim-syscall-dispatcher.patch` | `dlls/ntdll/unix/signal_arm64.c` | Slim ARM64 `__wine_syscall_dispatcher` fast path: drop serializing `FPCR`/`FPSR` reads, volatile NEON spills, and `msr NZCV` on normal return; capture live volatile FP/NEON on direct `NtGetContextThread`/`NtSetContextThread`/trace entry and hydrate lazily on signal/C paths |
+| `wine-arm64-fast-emulation-return.patch` | `dlls/ntdll/unix/signal_arm64.c` | Applies after `wine-arm64-slim-syscall-dispatcher.patch`. Clear stale `RESTORE_FLAGS_EMULATION` on native exception/APC/init dispatcher redirects and return directly in userspace to `KiUserEmulationDispatcher` on `NtContinue` instead of raising `SIGUSR2`, with `suspend_seq` seqlock and stack/FP fallback guards |
 | `wine-arm64-alert-futex.patch` | `dlls/ntdll/unix/sync.c` | 3-state futex protocol (`0=idle`, `1=alerted`, `2=waiting`) for `NtAlertThreadByThreadId`/`NtWaitForAlertByThreadId`, inline AArch64 `svc #0` futex helper, 128-byte padded `tid_alert_entry` preserving full 67M addressable TID range, and `tid_alert_blocks` bounds fix |
 | `wine-arm64-futex-queue-fast-wake.patch` | `dlls/ntdll/sync.c` | 128-byte aligned `futex_queues` on ARM64/ARM64EC and `seq_cst` waiters count so `RtlWakeAddressSingle`/`RtlWakeAddressAll` skip `queue->lock` on empty buckets |
 | `wine-arm64-alert-adaptive-spin.patch` | `dlls/ntdll/unix/sync.c` | Applies after `wine-arm64-alert-futex.patch`. Per-thread adaptive history-gated spin (`WINE_ALERT_SPIN_US`) in `NtWaitForAlertByThreadId` using the EL0 counter, disarming immediately on long waits (`>= 500 us`) and all timeouts (including zero-timeout polls) |
@@ -46,7 +47,7 @@ fixed-point scaling factors from `cntfrq_el0`.
   raw QPC timestamps across processes spanning a suspend boundary can set
   `WINE_DISABLE_QPC_TSC=1` to keep all processes on `NtQueryPerformanceCounter()`.
 
-### Slim ARM64 syscall dispatcher
+### Slim ARM64 syscall dispatcher and fast emulation return
 `__wine_syscall_dispatcher` saves only callee-saved `q8..q15` on entry and
 records whether full FP/NEON + `FPCR`/`FPSR` state was saved in the existing
 padding slot `frame->fp_saved` (`+0x124`, keeping `sizeof(struct syscall_frame)
@@ -75,6 +76,18 @@ call it from C. C code must save through `save_syscall_frame_fp`:
 The normal return skips `x20..x28` because C functions preserve them. A
 `CONTEXT_INTEGER` update changes them in the frame, so it sets
 `RESTORE_FLAGS_NONVOLATILE` to force the full return.
+
+`wine-arm64-fast-emulation-return.patch` (stacked on
+`wine-arm64-slim-syscall-dispatcher.patch`) eliminates the `raise(SIGUSR2)`
+round-trip on both halves of ARM64EC exception/APC delivery and `NtContinue`
+to emulated code: it clears stale `RESTORE_FLAGS_EMULATION` in
+`call_user_exception_dispatcher`, `call_user_apc_dispatcher`, and
+`init_syscall_frame` when `frame->pc` is redirected to a native dispatcher,
+and handles `RESTORE_FLAGS_EMULATION` returns via `prepare_emulation_return`
+plus a dedicated `__wine_syscall_dispatcher_emulation_return` tail (`ret x16`).
+Missing `ChpeV2CpuAreaInfo->SuspendDoorbell`, unhydrated `!frame->fp_saved`,
+mismatched `x18`, out-of-bounds `[StackLimit, StackBase]` stacks, and
+`SIGUSR1` redirects to native code all fall back to `raise(SIGUSR2)`.
 
 ### Thread alerts, `WaitOnAddress`, and adaptive spin
 `wine-arm64-alert-futex.patch` replaces the 2-state alert futex with a
