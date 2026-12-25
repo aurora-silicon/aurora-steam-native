@@ -197,6 +197,14 @@ leaving shader precompile threads unpinned across all cores. Set
 `AURORA_CORE_PIN=0` to disable, or run `aurora-core-pin --check` to inspect
 detected tiers. See `docs/heterogeneous-core-pinner.md` for details.
 
+## CPU limit for Cyberpunk 2077
+
+Cyberpunk 2077 stutters when it starts workers for many CPUs. On computers with
+more than eight, the launcher makes GE-Proton and Aurora Proton show it six to
+eight performance cores, the most efficient ones first. Other games see every
+CPU. Set the launch option `AURORA_CPU_TOPOLOGY=0 %command%` to turn this off, or
+set `WINE_CPU_TOPOLOGY` to choose the CPUs yourself. See `docs/cpu-topology.md`.
+
 ## Aurora Play
 
 `aurora-play` (installed next to `steam-native4k`) is a small GTK 4 launcher

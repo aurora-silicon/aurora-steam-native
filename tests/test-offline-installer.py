@@ -221,11 +221,12 @@ class OfflineInstallerTest(unittest.TestCase):
         (source / 'libexec').mkdir(parents=True)
         for name in ('bin', 'share'):
             (source / name).symlink_to(installer.HERE / name)
-        for name in ('steam-native4k-launch-loop.sh', 'aurora-core-pinner'):
+        for name in ('steam-native4k-launch-loop.sh', 'aurora-core-pinner', 'aurora-cpu-topology'):
             (source / 'libexec' / name).symlink_to(installer.HERE / 'libexec' / name)
         with mock.patch.object(installer, 'HERE', source), mock.patch.object(installer.shutil, 'which', return_value=None):
             (source / 'libexec/remote-play.so').write_bytes(b'shim')
             installer.install_launcher(self.root, prefix, self.base)
+            self.assertTrue(os.access(prefix / 'libexec/aurora-cpu-topology', os.X_OK))
             self.assertFalse((prefix / 'libexec/remote-play.so').exists())
             self.assertFalse((prefix / 'libexec/steam-shader-cache.so').exists())
             (source / 'libexec/steam-shader-cache.so').write_bytes(b'cache')

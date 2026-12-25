@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Aurora Silicon contributors
+# Managed by aurora-steam-native: copies of this file with this line are replaced when Steam starts.
+"""Limit the CPUs a Windows game sees to one efficient group of performance cores.
+
+Some games start a worker for every CPU and stutter when there are many. Wine
+shows a game only the CPUs named in WINE_CPU_TOPOLOGY ("6:0,1,2,3,4,5") and
+keeps its threads on them. The CPUs are chosen from what Linux reports in sysfs.
+
+The launch loop copies this file to protonfixes' folder for local fixes, as
+<Steam app ID>.py. GE-Proton and Aurora Proton then call main() for that game.
+Run as a program, it prints the topology this computer would get.
+"""
+import importlib
+import os
+import sys
+from pathlib import Path
+
+SYSFS_CPU_ROOT = Path("/sys/devices/system/cpu")
+# Cyberpunk 2077
+GAMES = frozenset({"1091500"})
+MIN_CPUS = 6
+MAX_CPUS = 8
+# Performance cores reach these shares of the highest clock and of the largest
+# cpu_capacity. Neither value is enough alone: an efficiency core can reach 70%
+# of a performance core's clock, and Linux reports equal capacities when the
+# device tree does not describe every core.
+MIN_FREQUENCY = 0.80
+MIN_CAPACITY = 0.65
+
+
+def read_cpus(path):
+    """The CPUs in a sysfs list, "0-5,8" or "0 1 2"."""
+    cpus = set()
+    for part in path.read_text(encoding="ascii").replace(",", " ").split():
+        first, _, last = part.partition("-")
+        cpus.update(range(int(first), int(last or first) + 1))
+    return cpus
+
+
+def read_values(root, cpus, name):
+    """{CPU: number} from a sysfs file that every CPU has."""
+    return {cpu: int((root / f"cpu{cpu}" / name).read_text(encoding="ascii")) for cpu in cpus}
+
+
+def read_strengths(root, cpus):
+    """{CPU: (cpu_capacity, highest clock)} of the performance cores."""
+    # Linux scales cpu_capacity by clock speed only with cpufreq, so there is
+    # no choice without it.
+    clocks = read_values(root, cpus, "cpufreq/cpuinfo_max_freq")
+    if min(clocks.values()) <= 0:
+        raise ValueError("no CPU frequency")
+    try:
+        capacities = read_values(root, cpus, "cpu_capacity")
+    except (OSError, ValueError):
+        capacities = dict.fromkeys(cpus, 0)
+    slowest = MIN_FREQUENCY * max(clocks.values())
+    smallest = MIN_CAPACITY * max(capacities.values())
+    return {cpu: (capacities[cpu], clocks[cpu]) for cpu in cpus
+            if clocks[cpu] >= slowest and capacities[cpu] >= smallest}
+
+
+def read_groups(root, cpus):
+    """The sets of CPUs that share a clock."""
+    groups = [read_cpus(path) & cpus for path in root.glob("cpufreq/policy*/affected_cpus")]
+    if set().union(*groups) != cpus:
+        raise ValueError("no cpufreq policy for some CPUs")
+    return groups
+
+
+def choose(clusters):
+    """Up to MAX_CPUS from the fewest clusters that hold MIN_CPUS, or None."""
+    chosen = []
+    for cluster in sorted(clusters, key=lambda cpus: (-len(cpus), cpus)):
+        chosen += cluster
+        if len(chosen) >= MIN_CPUS:
+            return sorted(chosen[:MAX_CPUS])
+    return None
+
+
+def cpu_topology(root=SYSFS_CPU_ROOT):
+    """A WINE_CPU_TOPOLOGY value, or None to leave every CPU visible."""
+    try:
+        cpus = read_cpus(root / "online")
+        if len(cpus) <= MAX_CPUS:
+            return None
+        strengths = read_strengths(root, cpus)
+        groups = read_groups(root, cpus)
+    except (OSError, ValueError):
+        return None
+    # Wine rejects CPU numbers from the count of online CPUs up, which exist when
+    # a CPU before them is offline.
+    usable = {cpu for cpu in strengths if cpu < len(cpus)}
+    tiers = {}  # {strength: clusters}
+    for group in groups:
+        for strength in {strengths[cpu] for cpu in group & usable}:
+            cluster = sorted(cpu for cpu in group & usable if strengths[cpu] == strength)
+            tiers.setdefault(strength, []).append(cluster)
+    # The weakest performance cores use the least power. Mix strengths only
+    # when no single one has enough CPUs.
+    candidates = [tiers[strength] for strength in sorted(tiers)]
+    candidates.append([cluster for clusters in candidates for cluster in clusters])
+    chosen = next(filter(None, map(choose, candidates)), None)
+    return f"{len(chosen)}:{','.join(map(str, chosen))}" if chosen else None
+
+
+def game_topology(env, root=SYSFS_CPU_ROOT):
+    """The topology to add to a game's environment, or None to leave it alone."""
+    if env.get("SteamAppId") not in GAMES or env.get("AURORA_CPU_TOPOLOGY") == "0" or "WINE_CPU_TOPOLOGY" in env:
+        return None
+    return cpu_topology(root)
+
+
+def run_bundled_fix(stage):
+    """A local fix replaces the one Proton brings for the same game, so run that too."""
+    try:
+        fix = importlib.import_module(f"protonfixes.gamefixes-steam.{os.environ.get('SteamAppId')}")
+    except ImportError:
+        return
+    getattr(fix, stage, lambda: None)()
+
+
+def early():
+    """Called by protonfixes before Proton reads its settings."""
+    run_bundled_fix("early")
+
+
+def main():
+    """Called by protonfixes just before the game starts."""
+    from protonfixes import util
+
+    run_bundled_fix("main")
+    # Proton's own copy of the environment also has user_settings.py,
+    # PROTON_CPU_TOPOLOGY and an affinity the game was started with.
+    topology = game_topology(sys.modules["__main__"].g_session.env)
+    if topology:
+        util.set_environment("WINE_CPU_TOPOLOGY", topology)
+
+
+if __name__ == "__main__":
+    print(cpu_topology() or "all CPUs")
