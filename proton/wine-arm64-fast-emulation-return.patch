@@ -10,8 +10,9 @@ Clear stale RESTORE_FLAGS_EMULATION in call_user_exception_dispatcher(),
 call_user_apc_dispatcher(), and init_syscall_frame() when frame->pc is
 redirected to a native ARM64EC entry point, and add
 prepare_emulation_return() plus a dedicated
-__wine_syscall_dispatcher_emulation_return tail so NtContinue returns
-to KiUserEmulationDispatcher without raising SIGUSR2.
+__wine_syscall_dispatcher_emulation_return tail (with compare-before-msr
+FPCR/FPSR restoration matching usr2_handler/rt_sigreturn) so NtContinue
+returns to KiUserEmulationDispatcher without raising SIGUSR2.
 
 Preserve full raise(SIGUSR2) fallback when pKiUserEmulationDispatcher or
 ChpeV2CpuAreaInfo->SuspendDoorbell is absent, frame->fp_saved is 0,
@@ -62,7 +63,7 @@ index 4504c9e..fc56cb3 100644
          hydrate_syscall_frame_fpu( get_syscall_frame(), sigcontext );
          context.ContextFlags = CONTEXT_FULL | CONTEXT_ARM64_X18 | CONTEXT_EXCEPTION_REQUEST;
          NtGetContextThread( GetCurrentThread(), &context );
-@@ -1679,6 +1682,83 @@ void syscall_dispatcher_return_slowpath(void)
+@@ -1679,6 +1682,86 @@ void syscall_dispatcher_return_slowpath(void)
      raise( SIGUSR2 );
  }
  
@@ -73,6 +74,9 @@ index 4504c9e..fc56cb3 100644
 +    ULONG64 sp;
 +};
 +C_ASSERT( sizeof(struct emulation_return_target) == 16 );
++C_ASSERT( offsetof(struct syscall_frame, x[18]) == 0x90 );
++C_ASSERT( offsetof(struct syscall_frame, fpcr) == 0x128 );
++C_ASSERT( offsetof(struct syscall_frame, fpsr) == 0x12c );
 +
 +struct emulation_return_target prepare_emulation_return( struct syscall_frame *frame );
 +
@@ -146,7 +150,7 @@ index 4504c9e..fc56cb3 100644
  /***********************************************************************
   *           init_syscall_frame
   */
-@@ -1739,6 +1819,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, BOOL suspend,
+@@ -1739,6 +1822,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, BOOL suspend,
      frame->pc    = (ULONG64)pLdrInitializeThunk;
      frame->x[0]  = (ULONG64)ctx;
      frame->x[18] = (ULONG64)teb;
@@ -154,7 +158,7 @@ index 4504c9e..fc56cb3 100644
      syscall_frame_fixup_for_fastpath( frame );
  
      pthread_sigmask( SIG_UNBLOCK, &server_block_set, NULL );
-@@ -1866,6 +1947,9 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+@@ -1866,6 +1950,9 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                     __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") ":\n\t"
                     "ldr w16, [sp, #0x10c]\n\t"  /* frame->restore_flags */
                     "tbz x16, #16, 1f\n\t"       /* RESTORE_FLAGS_EMULATION */
@@ -164,12 +168,22 @@ index 4504c9e..fc56cb3 100644
                     "bl " __ASM_NAME("syscall_dispatcher_return_slowpath") "\n"
                     "1:\ttbz x16, #1, 2f\n"      /* CONTEXT_INTEGER */
                     "ldp x12, x13, [sp, #0x80]\n\t" /* frame->x[16..17] */
-@@ -1914,6 +1998,12 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+@@ -1914,6 +2001,22 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                     "ldp x30, x17, [sp, #0xf0]\n\t"
                     "b " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_ret") "\n"
  
 +                   __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_emulation_return") ":\n\t"
-+                   "mov x16, x0\n\t"
++                   "ldr w17, [sp, #0x128]\n\t"  /* frame->fpcr */
++                   "mrs x16, FPCR\n\t"
++                   "cmp w16, w17\n\t"
++                   "b.eq 1f\n\t"
++                   "msr FPCR, x17\n"
++                   "1:\tldr w17, [sp, #0x12c]\n\t" /* frame->fpsr */
++                   "mrs x16, FPSR\n\t"
++                   "cmp w16, w17\n\t"
++                   "b.eq 2f\n\t"
++                   "msr FPSR, x17\n"
++                   "2:\tmov x16, x0\n\t"
 +                   "ldr x18, [sp, #0x90]\n\t"   /* frame->x[18] */
 +                   "mov sp, x1\n\t"
 +                   "ret x16\n"

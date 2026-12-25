@@ -84,8 +84,10 @@ to emulated code: it clears stale `RESTORE_FLAGS_EMULATION` in
 `call_user_exception_dispatcher`, `call_user_apc_dispatcher`, and
 `init_syscall_frame` when `frame->pc` is redirected to a native dispatcher,
 and handles `RESTORE_FLAGS_EMULATION` returns via `prepare_emulation_return`
-plus a dedicated `__wine_syscall_dispatcher_emulation_return` tail (`ret x16`).
-Missing `ChpeV2CpuAreaInfo->SuspendDoorbell`, unhydrated `!frame->fp_saved`,
+plus a dedicated `__wine_syscall_dispatcher_emulation_return` tail that
+restores hardware `FPCR`/`FPSR` with compare-before-`msr` before branching
+(`ret x16`) to `KiUserEmulationDispatcher`. Missing
+`ChpeV2CpuAreaInfo->SuspendDoorbell`, unhydrated `!frame->fp_saved`,
 mismatched `x18`, out-of-bounds `[StackLimit, StackBase]` stacks, and
 `SIGUSR1` redirects to native code all fall back to `raise(SIGUSR2)`.
 
@@ -217,9 +219,9 @@ builder does not update distribution packages.
 The patches split by side:
 
 - Unix side (a `ntdll.so` rebuild): `wine-arm64-slim-syscall-dispatcher.patch`,
-  `wine-arm64-alert-futex.patch`, `wine-arm64-alert-adaptive-spin.patch`,
-  `wine-arm64-yield-spin-backoff.patch` and
-  `wine-ntdll-virtual-query-seqlock.patch`.
+  `wine-arm64-fast-emulation-return.patch`, `wine-arm64-alert-futex.patch`,
+  `wine-arm64-alert-adaptive-spin.patch`, `wine-arm64-yield-spin-backoff.patch`
+  and `wine-ntdll-virtual-query-seqlock.patch`.
 - PE side (an ARM64X `ntdll.dll` rebuild): `wine-arm64-el0-qpc.patch`,
   `wine-arm64-futex-queue-fast-wake.patch` and
   `wine-ntdll-unwind-seqlock-cache.patch`.

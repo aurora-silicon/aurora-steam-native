@@ -84,6 +84,18 @@ class TestProtonNtdllPerfPatches(unittest.TestCase):
         self.assertIn("if (!frame->fp_saved) break;", emu)
         self.assertIn("teb->Tib.StackLimit", emu)
         self.assertIn("__wine_syscall_dispatcher_emulation_return", emu)
+        self.assertIn("offsetof(struct syscall_frame, fpcr) == 0x128", emu)
+        self.assertIn("offsetof(struct syscall_frame, fpsr) == 0x12c", emu)
+        self.assertIn("mrs x16, FPCR", emu)
+        self.assertIn("cmp w16, w17", emu)
+        self.assertIn("msr FPCR, x17", emu)
+        self.assertIn("mrs x16, FPSR", emu)
+        self.assertIn("msr FPSR, x17", emu)
+
+        doc_text = DOC_PATH.read_text(encoding="utf-8")
+        unix_side_match = re.search(r"- Unix side \(a `ntdll\.so` rebuild\):(.+?)\n- PE side", doc_text, re.DOTALL)
+        self.assertIsNotNone(unix_side_match, "missing Unix side bullet in arm64-ntdll-perf.md")
+        self.assertIn("wine-arm64-fast-emulation-return.patch", unix_side_match.group(1))
 
         unwind = (PROTON_DIR / "wine-ntdll-unwind-seqlock-cache.patch").read_text(encoding="utf-8")
         self.assertIn("clamp_begin", unwind)
