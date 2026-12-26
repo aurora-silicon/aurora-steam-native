@@ -454,6 +454,8 @@ echo "system_path=${SYSTEM_PATH-<unset>}"
         self.assertIn("args", values)
 
     def test_large_log_that_cannot_be_emptied_does_not_stop_the_launch(self):
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses 0400 read-only permissions on console.log")
         values, log = self.run_with_log(b"x" * (self.LOG_LIMIT + 1), before=lambda log: log.chmod(0o400))
         self.assertIn("args", values)
         self.assertEqual(log.stat().st_size, self.LOG_LIMIT + 1)
