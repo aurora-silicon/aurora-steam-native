@@ -236,6 +236,47 @@ class OfflineInstallerTest(unittest.TestCase):
             self.assertEqual((prefix / 'libexec/remote-play.so').read_bytes(), b'shim')
             self.assertEqual((prefix / 'libexec/remote-play-va.so').read_bytes(), b'backend')
 
+    def run_main(self, home):
+        """Install online into home with a synthetic client; returns the urlopen mock."""
+        with mock.patch.object(installer.Path, 'home', return_value=home), \
+                mock.patch.object(installer.shutil, 'which', return_value=None), \
+                mock.patch.object(installer.urllib.request, 'urlopen',
+                                  side_effect=lambda *_, **__: io.BytesIO(self.manifest.read_bytes())) as urlopen:
+            self.urlopen = urlopen
+            installer.main(['--root', str(self.root), '--downloads', str(self.cache),
+                            '--prefix', str(self.base / 'prefix')])
+
+    def test_links_of_another_steam_are_refused_before_the_download(self):
+        for number, name in enumerate(('root', 'steam', 'sdkarm64')):
+            with self.subTest(name=name):
+                home = self.base / f'home{number}'
+                (home / '.steam').mkdir(parents=True)
+                old = home / '.steam' / name
+                old.symlink_to(self.base / 'removed-steam')
+                with self.assertRaisesRegex(SystemExit, f'{old}'):
+                    self.run_main(home)
+                self.urlopen.assert_not_called()
+                self.assert_untouched()
+                self.assertEqual(os.listdir(home / '.steam'), [name])
+        old.unlink()
+        self.run_main(home)
+        self.assertEqual((home / '.steam/sdkarm64').resolve(), self.root / 'linuxarm64')
+
+    def test_second_run_finishes_the_links_of_a_complete_client(self):
+        home = self.base / 'home'
+        home.mkdir()
+        with mock.patch.object(installer, 'install_launcher', side_effect=OSError('interrupted')), \
+                self.assertRaises(OSError):
+            self.run_main(home)
+        self.assertTrue(self.root.exists())
+        self.run_main(home)
+        self.urlopen.assert_not_called()
+        for name in ('root', 'steam'):
+            self.assertEqual((home / '.steam' / name).resolve(), self.root)
+        self.assertTrue((home / '.steam/sdkarm64').is_symlink())
+        with self.assertRaisesRegex(SystemExit, 'refusing to overwrite'):
+            self.run_main(home)
+
     def test_cli_refuses_incomplete_or_launcher_only_offline_options(self):
         for arguments in [['--manifest-sha256', self.pin], ['--offline-manifest', str(self.manifest)],
                           ['--offline-manifest', str(self.manifest), '--manifest-sha256', self.pin, '--launcher-only']]:

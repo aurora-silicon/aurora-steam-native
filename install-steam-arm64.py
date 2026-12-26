@@ -276,6 +276,19 @@ def link_alias(alias, target):
     alias.symlink_to(target)
 
 
+def missing_links(root, home):
+    """The links in ~/.steam that a client in root still needs. Stops at one that points
+    elsewhere, also at a dead one that a removed Steam left behind."""
+    links = {'root': root, 'steam': root, 'sdkarm64': root / 'linuxarm64'}
+    links = {home / '.steam' / name: target for name, target in links.items()}
+    present = [alias for alias in links if alias.is_symlink() or alias.exists()]
+    foreign = [str(alias) for alias in present if alias.resolve() != links[alias].resolve()]
+    if foreign:
+        sys.exit(f'Left by another Steam installation: {", ".join(foreign)}\n'
+                 'Move this aside and start again; nothing was changed')
+    return [alias for alias in links if alias not in present]
+
+
 def install_file(src, dst, mode):
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(src, dst)
@@ -403,9 +416,14 @@ def main(argv=None):
             sys.exit(f'no native ARM64 Steam client under {root}')
     else:
         root = args.root.expanduser().absolute()
-        install_client(root, args.downloads.expanduser(), offline=args.offline_manifest is not None,
-                       manifest_path=args.offline_manifest.expanduser() if args.offline_manifest else None,
-                       manifest_sha256=args.manifest_sha256, beta=args.beta)
+        # Look at the links before the download. A client whose links are missing is
+        # one that an earlier run could not finish: unpack_client publishes it whole.
+        unfinished = (missing_links(root, home) and args.offline_manifest is None
+                      and (root / 'steamrtarm64/steam').is_file())
+        if not unfinished:
+            install_client(root, args.downloads.expanduser(), offline=args.offline_manifest is not None,
+                           manifest_path=args.offline_manifest.expanduser() if args.offline_manifest else None,
+                           manifest_sha256=args.manifest_sha256, beta=args.beta)
     install_launcher(root, prefix, home)
     print(f'Native ARM64 Steam in {root}; start it with {prefix}/bin/steam-native4k')
 
