@@ -401,7 +401,7 @@ AURORA_FOSSILIZE_EOF
   printf "Aurora native Steam parent_pid=%s pages=4096 requested_restarts=%s\n" "$$" "$AURORA_RESTARTS" >&2 || :
   sha256sum "$AURORA_NATIVE_BINARY" >&2 || :
   if [ -n "$AURORA_BETA" ]; then
-   if aurora_client -beta "$AURORA_BETA" "$@"; then
+   if aurora_client -setbeta "$AURORA_BETA" "$@"; then
     AURORA_STATUS=0
    else
     AURORA_STATUS=$?

@@ -263,9 +263,9 @@ echo "system_path=${SYSTEM_PATH-<unset>}"
         values, _, _, _ = self.run_loop(extra_args=("-silent",))
         self.assertEqual(values["args"], "-silent")
 
-    def test_opt_in_beta_passes_beta_flag(self):
+    def test_opt_in_beta_passes_setbeta_flag(self):
         values, _, _, _ = self.run_loop(beta="publicbeta", extra_args=("-silent",))
-        self.assertEqual(values["args"], "-beta publicbeta -silent")
+        self.assertEqual(values["args"], "-setbeta publicbeta -silent")
 
     def test_invalid_beta_name_is_rejected(self):
         values, _, _, _ = self.run_loop(beta="bad channel!", expect_rc=2)
