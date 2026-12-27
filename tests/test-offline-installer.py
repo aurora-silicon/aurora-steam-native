@@ -239,12 +239,25 @@ class OfflineInstallerTest(unittest.TestCase):
     def run_main(self, home):
         """Install online into home with a synthetic client; returns the urlopen mock."""
         with mock.patch.object(installer.Path, 'home', return_value=home), \
+                mock.patch.object(installer.os, 'geteuid', return_value=1000), \
                 mock.patch.object(installer.shutil, 'which', return_value=None), \
                 mock.patch.object(installer.urllib.request, 'urlopen',
                                   side_effect=lambda *_, **__: io.BytesIO(self.manifest.read_bytes())) as urlopen:
             self.urlopen = urlopen
             installer.main(['--root', str(self.root), '--downloads', str(self.cache),
                             '--prefix', str(self.base / 'prefix')])
+
+    def test_root_invocation_is_refused_before_the_download(self):
+        home = self.base / 'root-home'
+        home.mkdir()
+        with mock.patch.object(installer.Path, 'home', return_value=home), \
+                mock.patch.object(installer.os, 'geteuid', return_value=0), \
+                mock.patch.object(installer.urllib.request, 'urlopen') as urlopen, \
+                self.assertRaisesRegex(SystemExit, 'Install as the desktop user, not root'):
+            installer.main(['--root', str(self.root), '--downloads', str(self.cache),
+                            '--prefix', str(self.base / 'prefix')])
+        urlopen.assert_not_called()
+        self.assert_untouched()
 
     def test_links_of_another_steam_are_refused_before_the_download(self):
         for number, name in enumerate(('root', 'steam', 'sdkarm64')):
