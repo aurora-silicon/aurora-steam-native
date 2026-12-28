@@ -75,10 +75,14 @@ fi
 # matching proton/aurora-proton.
 export FEX_PROFILESTATS=${FEX_PROFILESTATS-0}
 # Disable FEX runtime telemetry and SLR4 per-launch locale regeneration by
-# default (keeps SteamLinuxRuntime_4 startup under 1s), and skip NVAPI/Xalia
-# Proton helpers that have no benefit on Apple Silicon. Callers override any
-# of these by exporting them beforehand.
+# default (keeps SteamLinuxRuntime_4 startup under 1s), keep FEX's dynamic
+# code disk cache enabled, raise Mesa's shared shader cache cap above its
+# 1 GiB default so AAA titles do not evict each other's compiled pipelines,
+# and skip NVAPI/Xalia Proton helpers that have no benefit on Apple Silicon.
+# Callers override any of these by exporting them beforehand.
 export FEX_DISABLETELEMETRY=${FEX_DISABLETELEMETRY-1}
+export FEX_DISKCACHE=${FEX_DISKCACHE-1}
+export MESA_SHADER_CACHE_MAX_SIZE=${MESA_SHADER_CACHE_MAX_SIZE-8G}
 export PRESSURE_VESSEL_GENERATE_LOCALES=${PRESSURE_VESSEL_GENERATE_LOCALES-0}
 export PROTON_USE_XALIA=${PROTON_USE_XALIA-0}
 export PROTON_ENABLE_NVAPI=${PROTON_ENABLE_NVAPI-0}
