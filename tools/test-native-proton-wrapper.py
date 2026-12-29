@@ -13,10 +13,11 @@ class Contract(unittest.TestCase):
  def run_cli(self,*args,**extra):
   env=dict(os.environ,AURORA_USERPAGES_LAUNCHER=str(self.runner),CONTRACT_MARKER='inherited');env.pop('PROTON_ENABLE_WAYLAND',None);env.pop('FEX_PROFILESTATS',None);env.update(extra)
   return subprocess.run([str(self.tool/'aurora-proton'),*args],env=env,capture_output=True,text=True)
- def test_wayland_default_on(self):
-  r=self.run_cli('run');self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(json.loads(r.stdout)['wayland'],'1')
- def test_wayland_opt_out_kept(self):
-  r=self.run_cli('run',PROTON_ENABLE_WAYLAND='0');self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(json.loads(r.stdout)['wayland'],'0')
+ def test_wayland_default_unset(self):
+  r=self.run_cli('run');self.assertEqual(r.returncode,0,r.stderr);self.assertIsNone(json.loads(r.stdout)['wayland'])
+ def test_wayland_override_kept(self):
+  for v in ('1','0'):
+   r=self.run_cli('run',PROTON_ENABLE_WAYLAND=v);self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(json.loads(r.stdout)['wayland'],v)
  def test_fex_profilestats_default_off(self):
   r=self.run_cli('run');self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(json.loads(r.stdout)['profilestats'],'0')
  def test_fex_profilestats_opt_in_kept(self):

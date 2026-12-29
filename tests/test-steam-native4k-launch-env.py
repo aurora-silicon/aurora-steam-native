@@ -330,9 +330,11 @@ echo "system_path=${SYSTEM_PATH-<unset>}"
             self.assertEqual(list((aliases / "sdk64").iterdir()), [])
             self.assertIn("sdk64 is not a symlink", values["_console_log"])
 
-    def test_proton_enable_wayland_defaults_on_and_preserves_caller_override(self):
+    def test_proton_enable_wayland_defaults_unset_and_preserves_caller_override(self):
         default_values, _, _, _ = self.run_loop()
-        self.assertEqual(default_values["proton_wayland"], "1")
+        self.assertEqual(default_values["proton_wayland"], "<unset>")
+        opt_in_values, _, _, _ = self.run_loop(extra_env={"PROTON_ENABLE_WAYLAND": "1"})
+        self.assertEqual(opt_in_values["proton_wayland"], "1")
         opt_out_values, _, _, _ = self.run_loop(extra_env={"PROTON_ENABLE_WAYLAND": "0"})
         self.assertEqual(opt_out_values["proton_wayland"], "0")
         empty_opt_out, _, _, _ = self.run_loop(extra_env={"PROTON_ENABLE_WAYLAND": ""})
