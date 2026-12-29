@@ -216,6 +216,8 @@ class RoutingTests(unittest.TestCase):
         lock.write_text(json.dumps({'historical_artifact_sha256': {'files/ntdll.so': hashlib.sha256(b'fixture').hexdigest()}}))
         args = [sys.executable, str(HELPER), 'audit', '--wrapper', str(self.wrapper), '--source-lock', str(lock)]
         self.assertEqual(subprocess.run(args, capture_output=True).returncode, 0)
+        missing = subprocess.run([sys.executable, str(HELPER), 'audit', '--wrapper', str(self.wrapper)], capture_output=True)
+        self.assertEqual(missing.returncode, 2)
         artifact.write_bytes(b'changed')
         self.assertEqual(subprocess.run(args, capture_output=True).returncode, 2)
 

@@ -6,4 +6,4 @@
 
 - Default branch: `main`. Open pull requests against it from `feat/`, `fix/` or `wip/` branches.
 - Reviews and merges: Core (https://github.com/aurora-silicon/agent-guidelines/blob/main/policy/access-tiers.md).
-- Proton component patches (frozen): Do not add new `.patch` files under `proton/` in this repository. The existing patch queue stays on `main` only until the 2 January 2027 update ships and will be removed afterward; open all new Proton, Wine, vkd3d-proton, DXVK and FEX pull requests directly in `aurora-silicon/{Proton,wine,vkd3d-proton,dxvk,fex}` instead (`proton/aurora-proton` runtime wrapper changes still belong here).
+- Proton component patches: Wine, DXVK, vkd3d-proton, FEX and Proton patches do not belong in `proton/` here. Open pull requests directly in `aurora-silicon/{Proton,wine,vkd3d-proton,dxvk,fex}` instead; `proton/` in this repository keeps only the `aurora-proton` runtime wrapper.

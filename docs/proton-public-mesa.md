@@ -5,7 +5,8 @@ to system Mesa. Remove only that wrapper's Mesa pins after identifying the
 actual compatibility tool, verifying its source/build receipt, and recording
 its current hash. This preserves its Wine/FEX setup and the game's prefix.
 
-`proton/guarded-proton-source-lock.json` records the recovered GE-Proton11-7
+A source-lock JSON (historically `proton/guarded-proton-source-lock.json` on
+pre-cutover commits of this repository) records a recovered GE-Proton11-7
 source graph, custom FEX bridge revision, published Wine payload guard,
 toolchain inputs and historical guarded Unix ntdll hash. All source revisions
 are public. It distinguishes known inputs from missing reproduction and current
@@ -42,7 +43,7 @@ not launch another game during the change.
 ```sh
 python3 tools/proton-mesa-routing.py inspect --wrapper "$WRAPPER"
 python3 tools/proton-mesa-routing.py audit --wrapper "$WRAPPER" \
-  --source-lock proton/guarded-proton-source-lock.json
+  --source-lock "$SOURCE_LOCK"
 python3 tools/proton-mesa-routing.py plan --wrapper "$WRAPPER" \
   --expected-sha256 "$BEFORE" --retire-prefix "$LEGACY_PREFIX"
 python3 tools/proton-mesa-routing.py apply --wrapper "$WRAPPER" \

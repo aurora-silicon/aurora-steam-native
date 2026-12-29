@@ -46,6 +46,6 @@ CPU topology comes from `/sys/devices/system/cpu`, and desktop vs. laptop power 
 
 - [`aurora-core-pin`](heterogeneous-core-pinner.md) finds its cores in sysfs and works as before. It moves the threads it knows to the Super cores and `wine_threadpool` to all Performance cores. The others stay on the limited set.
 - GameMode with `pin_cores=yes` moves every thread of a registered game to its own choice of cores, again every few seconds. The game still counts only the CPUs in the set but runs on GameMode's cores. `alarm-aurora` (`aurora-gamemode`) and `nixos-aurora` (`modules/gamemode.nix`) both set `pin_cores=yes` by default. The `steam` package of `alarm-aurora` also registers every game; `AURORA_STEAM_GAMEMODE=0` turns that off.
-- Wine with [`wine-ntdll-vkd3d-sibling-affinity.patch`](../proton/arm64-ntdll-perf.md#gpu-queue-threads-next-to-a-cpu-limit) moves the queue and fence threads of vkd3d-proton and DXVK to equivalent cores left out of the set, such as 10 and 11 on the M5 Max laptop.
+- Aurora Wine ([`aurora-silicon/wine`](https://github.com/aurora-silicon/wine)) moves the queue and fence threads of vkd3d-proton and DXVK to equivalent cores left out of the set, such as 10 and 11 on the M5 Max laptop.
 
 A thread on a CPU outside the set gets that CPU's host number from `GetCurrentProcessorNumber`.
