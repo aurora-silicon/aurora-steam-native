@@ -366,6 +366,9 @@ def install_launcher(root, prefix, home):
     adapter = Path('libexec/steam-shader-cache.so')
     if (HERE / adapter).is_file():
         install_file(HERE / adapter, prefix / adapter, 0o755)
+    appindicator = Path('libexec/appindicator/libappindicator.so.1')
+    if (HERE / appindicator).is_file():
+        install_file(HERE / appindicator, prefix / appindicator, 0o755)
     apps = prefix / 'share/applications'
     # Desktop sessions do not always have ~/.local/bin on PATH: use the absolute path.
     wrapper = str((prefix / 'bin/steam-native4k').absolute())

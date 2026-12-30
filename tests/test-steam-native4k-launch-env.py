@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import resource
+import shlex
 import shutil
 import subprocess
 import sys
@@ -17,7 +18,8 @@ LOOP = Path(__file__).parents[1] / "libexec/steam-native4k-launch-loop.sh"
 class LaunchEnvironment(unittest.TestCase):
     def run_loop(self, provider_exists=True, caller_provider=None, soft_nofile=None, launcher_from_path=False,
                  libpng=None, caller_preload=None, beta=None, extra_args=(), sdk=(),
-                 fex_profilestats=None, extra_env=None, expect_rc=0, bridge=(), runtime_files=()):
+                 fex_profilestats=None, extra_env=None, expect_rc=0, bridge=(), runtime_files=(),
+                 ldconfig_output=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             steam = root / "steam/steamrtarm64/steam"
@@ -30,7 +32,9 @@ class LaunchEnvironment(unittest.TestCase):
                 shutil.copy2(LOOP, loop)
                 (steam.parent / "streaming_client").touch(mode=0o755)
                 for lib in bridge:
-                    (root / lib).touch()
+                    target = root / lib
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.touch()
             report = root / "report"
             # Stands in for the client: record the preload and args it starts with, its library path, and
             # the environment of a host program it starts with the same assignments as the real client.
@@ -39,6 +43,7 @@ exec >> "$REPORT"
 echo "preload=${LD_PRELOAD-<unset>}"
 echo "args=$*"
 echo "client_libs=$LD_LIBRARY_PATH"
+echo "appindicator_dir=${AURORA_STEAM_APPINDICATOR_DIR-<unset>}"
 LD_LIBRARY_PATH="${SYSTEM_LD_LIBRARY_PATH-${LD_LIBRARY_PATH}}" PATH="${SYSTEM_PATH-${PATH}}" \\
     /bin/sh -c 'echo "host_libs=$LD_LIBRARY_PATH"; echo "host_path=$PATH"'
 echo "system_path=${SYSTEM_PATH-<unset>}"
@@ -81,6 +86,9 @@ echo "system_path=${SYSTEM_PATH-<unset>}"
             (tools / "getconf").write_text("#!/bin/sh\ncase \"$1\" in PAGE_SIZE|PAGESIZE) echo 4096;;"
                                            f" *) exec {getconf} \"$@\";; esac\n")
             (tools / "getconf").chmod(0o755)
+            if ldconfig_output is not None:
+                (tools / "ldconfig").write_text(f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(ldconfig_output)}\n")
+                (tools / "ldconfig").chmod(0o755)
             provider = root / "aurora-fex-mesa/graphics_provider.json"
             if provider_exists:
                 provider.parent.mkdir()
@@ -265,6 +273,62 @@ echo "system_path=${SYSTEM_PATH-<unset>}"
         self.assertEqual(values["client_libs"], f"{runtime}:{runtime}/libs:/opt/a b:/opt/c")
         self.assertEqual(values["host_libs"], "/opt/a b:/opt/c")
         self.assertNotIn("/stale", values["system_path"])
+
+    def test_appindicator_shim_appended_when_host_lacks_libappindicator(self):
+        values, provider, _, _ = self.run_loop(
+            bridge=("appindicator/libappindicator.so.1",),
+            extra_env={"LD_LIBRARY_PATH": "/opt/custom", "AURORA_STEAM_HOST_APPINDICATOR": ""})
+        root = Path(provider).parents[1]
+        runtime = root / "steam/steamrtarm64"
+        shim_dir = root / "appindicator"
+        self.assertEqual(values["client_libs"], f"{runtime}:{runtime}/libs:/opt/custom:{shim_dir}")
+        self.assertEqual(values["host_libs"], "/opt/custom")
+        self.assertNotIn("appindicator", values["host_libs"])
+        self.assertEqual(values["appindicator_dir"], "<unset>")
+
+    def test_appindicator_shim_omitted_when_host_has_native_libappindicator(self):
+        with tempfile.TemporaryDirectory() as hostdir:
+            native = Path(hostdir) / "libappindicator.so.1"
+            native.write_bytes(b"")
+            values, provider, _, _ = self.run_loop(
+                bridge=("appindicator/libappindicator.so.1",),
+                extra_env={"AURORA_STEAM_HOST_APPINDICATOR": str(native)})
+        runtime = Path(provider).parents[1] / "steam/steamrtarm64"
+        self.assertEqual(values["client_libs"], f"{runtime}:{runtime}/libs")
+        self.assertEqual(values["host_libs"], "")
+        self.assertEqual(values["appindicator_dir"], "<unset>")
+
+    def test_appindicator_shim_respects_ldconfig_and_ignores_stale_env(self):
+        # Stale outer AURORA_STEAM_APPINDICATOR_DIR must not leak when shim is absent.
+        values, provider, _, _ = self.run_loop(extra_env={"AURORA_STEAM_APPINDICATOR_DIR": "/stale/appind"})
+        runtime = Path(provider).parents[1] / "steam/steamrtarm64"
+        self.assertEqual(values["client_libs"], f"{runtime}:{runtime}/libs")
+        self.assertEqual(values["appindicator_dir"], "<unset>")
+
+        # If the test host itself has no standard-path libappindicator.so.1, verify ldconfig probing.
+        std_paths = (
+            "/usr/lib64/libappindicator.so.1",
+            "/usr/lib/aarch64-linux-gnu/libappindicator.so.1",
+            "/usr/lib/libappindicator.so.1",
+            "/run/current-system/sw/lib/libappindicator.so.1",
+        )
+        if not any(os.access(p, os.R_OK) for p in std_paths):
+            with tempfile.TemporaryDirectory() as hostdir:
+                native = Path(hostdir) / "libappindicator.so.1"
+                native.write_bytes(b"")
+                # AArch64 entry in ldconfig -> omit shim.
+                found, provider, _, _ = self.run_loop(
+                    bridge=("appindicator/libappindicator.so.1",),
+                    ldconfig_output=f"\tlibappindicator.so.1 (libc6,AArch64) => {native}")
+                runtime = Path(provider).parents[1] / "steam/steamrtarm64"
+                self.assertEqual(found["client_libs"], f"{runtime}:{runtime}/libs")
+                # Only non-AArch64 entry in ldconfig -> append shim.
+                other_arch, provider, _, _ = self.run_loop(
+                    bridge=("appindicator/libappindicator.so.1",),
+                    ldconfig_output=f"\tlibappindicator.so.1 (libc6) => {native}")
+                root = Path(provider).parents[1]
+                runtime = root / "steam/steamrtarm64"
+                self.assertEqual(other_arch["client_libs"], f"{runtime}:{runtime}/libs:{root / 'appindicator'}")
 
     def test_default_channel_does_not_force_publicbeta(self):
         values, _, _, _ = self.run_loop(extra_args=("-silent",))

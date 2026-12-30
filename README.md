@@ -62,6 +62,30 @@ completion and cache reuse on the next launch. A directory on disk alone
 does not establish any of those. Steam controls which games and compatibility
 tools receive pipeline downloads.
 
+## System tray menu (`libappindicator.so.1`)
+
+Valve's native ARM64 client builds its tray menu with GTK 2 and `dlopen`s
+`libappindicator.so.1`. Distributions that only ship GTK 3
+`libayatana-appindicator` (`libayatana-appindicator3.so.1`, such as Arch Linux
+ARM) lack `libappindicator.so.1`, and a plain symlink crashes when GTK 2 was
+loaded without `RTLD_GLOBAL`. Build the optional [AppIndicator shim](appindicator/)
+with a native C compiler before installing or refreshing the launcher:
+
+    make -C appindicator check
+    make -C appindicator install libexecdir="$PWD/libexec"
+
+Distribution packages should build for aarch64 and run
+`make -C appindicator install DESTDIR=… libexecdir=…` with the directory
+containing `steam-native4k-launch-loop.sh`. The launcher appends
+`libexec/appindicator` to Steam's `LD_LIBRARY_PATH` (never to
+`SYSTEM_LD_LIBRARY_PATH`) only when the host does not already provide a native
+`libappindicator.so.1`, so distributions with GTK 2 `libappindicator` keep
+using their native library. On first call, the shim promotes already-loaded
+GTK 2 libraries to `RTLD_GLOBAL`, opens `libayatana-appindicator3.so.1` (or
+`libappindicator3.so.1`) with `RTLD_LOCAL`, and degrades cleanly to no-ops if
+neither backend is installed. Remove `libexec/appindicator/libappindicator.so.1`
+and restart Steam to disable it.
+
 ## Remote Play on stateless video decoders
 
 The native ARM64 streaming client looks for a stateful V4L2 decoder. Apple AVD

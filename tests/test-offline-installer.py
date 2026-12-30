@@ -229,12 +229,17 @@ class OfflineInstallerTest(unittest.TestCase):
             self.assertTrue(os.access(prefix / 'libexec/aurora-cpu-topology', os.X_OK))
             self.assertFalse((prefix / 'libexec/remote-play.so').exists())
             self.assertFalse((prefix / 'libexec/steam-shader-cache.so').exists())
+            self.assertFalse((prefix / 'libexec/appindicator/libappindicator.so.1').exists())
             (source / 'libexec/steam-shader-cache.so').write_bytes(b'cache')
             (source / 'libexec/remote-play-va.so').write_bytes(b'backend')
+            (source / 'libexec/appindicator').mkdir()
+            (source / 'libexec/appindicator/libappindicator.so.1').write_bytes(b'appind')
             installer.install_launcher(self.root, prefix, self.base)
             self.assertEqual((prefix / 'libexec/steam-shader-cache.so').read_bytes(), b'cache')
             self.assertEqual((prefix / 'libexec/remote-play.so').read_bytes(), b'shim')
             self.assertEqual((prefix / 'libexec/remote-play-va.so').read_bytes(), b'backend')
+            self.assertEqual((prefix / 'libexec/appindicator/libappindicator.so.1').read_bytes(), b'appind')
+            self.assertEqual(stat.S_IMODE((prefix / 'libexec/appindicator/libappindicator.so.1').stat().st_mode), 0o755)
 
     def run_main(self, home):
         """Install online into home with a synthetic client; returns the urlopen mock."""

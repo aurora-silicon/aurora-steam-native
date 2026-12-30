@@ -224,6 +224,41 @@ if [[ "$aurora_libexec" != *[[:space:]:]* ]] && [ -f "$AURORA_STEAM_ROOT/steamrt
  aurora_preload=${AURORA_STEAM_CLIENT_PRELOAD:-${LD_PRELOAD:-}}
  export AURORA_STEAM_CLIENT_PRELOAD="${aurora_preload:+$aurora_preload:}$aurora_libexec/steam-shader-cache.so"
 fi
+# Valve's native ARM64 client builds its tray menu with GTK 2 and dlopens
+# libappindicator.so.1. Append the compatibility shim directory to Steam's
+# LD_LIBRARY_PATH (after SYSTEM_LD_LIBRARY_PATH is saved) only when the host
+# does not already provide a native libappindicator.so.1, so distributions
+# with GTK 2 libappindicator (such as Fedora) keep using their native library.
+unset AURORA_STEAM_APPINDICATOR_DIR
+if [[ "$aurora_libexec" != *:* ]] && [ -r "$aurora_libexec/appindicator/libappindicator.so.1" ]; then
+ aurora_host_appindicator=${AURORA_STEAM_HOST_APPINDICATOR-}
+ if [[ ! ${AURORA_STEAM_HOST_APPINDICATOR+x} ]]; then
+  aurora_host_appindicator=
+  for candidate in /usr/lib64/libappindicator.so.1 \
+                   /usr/lib/aarch64-linux-gnu/libappindicator.so.1 \
+                   /usr/lib/libappindicator.so.1 \
+                   /run/current-system/sw/lib/libappindicator.so.1; do
+   if [ -r "$candidate" ]; then aurora_host_appindicator=$candidate; break; fi
+  done
+  if [ -z "$aurora_host_appindicator" ]; then
+   aurora_ldconfig=$(command -v ldconfig 2>/dev/null || { [ -x /sbin/ldconfig ] && echo /sbin/ldconfig; } || true)
+   if [ -n "$aurora_ldconfig" ]; then
+    aurora_shim_real=$(readlink -f -- "$aurora_libexec/appindicator/libappindicator.so.1" 2>/dev/null || true)
+    aurora_ld_hit=$("$aurora_ldconfig" -p 2>/dev/null |
+     awk '!found && $1 == "libappindicator.so.1" && $0 ~ /\([^)]*AArch64[^)]*\)[[:space:]]*=>[[:space:]]*/ {
+      sub(/^.*=>[[:space:]]*/, ""); print; found = 1
+     }' || true)
+    if [ -n "$aurora_ld_hit" ] && [ -r "$aurora_ld_hit" ] &&
+       [ "$(readlink -f -- "$aurora_ld_hit" 2>/dev/null || true)" != "$aurora_shim_real" ]; then
+     aurora_host_appindicator=$aurora_ld_hit
+    fi
+   fi
+  fi
+ fi
+ if [ -z "$aurora_host_appindicator" ] || [ ! -r "$aurora_host_appindicator" ]; then
+  export AURORA_STEAM_APPINDICATOR_DIR="$aurora_libexec/appindicator"
+ fi
+fi
 # The session can retain an older deprecated ICD override after the Steam
 # wrapper selects a newer prefix. Keep one source of Vulkan driver selection
 # for Steam and every runtime child; older loaders use their default catalog.
@@ -289,8 +324,8 @@ exec "$AURORA_USERPAGES_LAUNCHER" 4k /bin/bash -c '
  # to its own library path without them. Its older libnghttp2 then breaks every program that uses the libcurl
  # of the host. Save both before the client directories go in front, as the vendor steam.sh does.
  export SYSTEM_LD_LIBRARY_PATH="${LD_LIBRARY_PATH-}" SYSTEM_PATH="$PATH"
- export LD_LIBRARY_PATH="$AURORA_STEAM_ROOT/steamrtarm64:$AURORA_STEAM_ROOT/steamrtarm64/libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
- unset STEAM_RUNTIME STEAM_RUNTIME_LIBRARY_PATH
+ export LD_LIBRARY_PATH="$AURORA_STEAM_ROOT/steamrtarm64:$AURORA_STEAM_ROOT/steamrtarm64/libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}${AURORA_STEAM_APPINDICATOR_DIR:+:$AURORA_STEAM_APPINDICATOR_DIR}"
+ unset STEAM_RUNTIME STEAM_RUNTIME_LIBRARY_PATH AURORA_STEAM_APPINDICATOR_DIR
  AURORA_CLIENT_PRELOAD_SET=${AURORA_STEAM_CLIENT_PRELOAD+x}
  AURORA_CLIENT_PRELOAD=${AURORA_STEAM_CLIENT_PRELOAD-}
  unset AURORA_STEAM_CLIENT_PRELOAD
