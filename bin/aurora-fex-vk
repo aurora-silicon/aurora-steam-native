@@ -753,7 +753,6 @@ def prepare_launch_env(cmd, env, *, force_no_thunks=False, host_root=Path("/"), 
     out.setdefault("PRESSURE_VESSEL_GENERATE_LOCALES", "0")
     out.setdefault("PROTON_USE_XALIA", "0")
     out.setdefault("PROTON_ENABLE_NVAPI", "0")
-    out.setdefault("DOTNET_EnableWriteXorExecute", "0")
     out.setdefault("MESA_VK_WSI_PRESENT_MODE", "mailbox")
     _merge_vkd3d_config(out)
 
