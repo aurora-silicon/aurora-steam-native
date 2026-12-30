@@ -23,6 +23,7 @@ class LaunchEnvironment(unittest.TestCase):
             steam = root / "steam/steamrtarm64/steam"
             steam.parent.mkdir(parents=True)
             for name in runtime_files:
+                (steam.parent / name).parent.mkdir(parents=True, exist_ok=True)
                 (steam.parent / name).touch(mode=0o755)
             loop = LOOP
             if bridge:
@@ -39,6 +40,9 @@ exec >> "$REPORT"
 echo "preload=${LD_PRELOAD-<unset>}"
 echo "args=$*"
 echo "client_libs=$LD_LIBRARY_PATH"
+cd "$HOME/.local/state/aurora-steam-native4k/tray" 2>/dev/null && for link in *; do
+    echo "tray/$link=$(basename "$(readlink -f "$link")")"
+done
 LD_LIBRARY_PATH="${SYSTEM_LD_LIBRARY_PATH-${LD_LIBRARY_PATH}}" PATH="${SYSTEM_PATH-${PATH}}" \\
     /bin/sh -c 'echo "host_libs=$LD_LIBRARY_PATH"; echo "host_path=$PATH"'
 echo "system_path=${SYSTEM_PATH-<unset>}"
@@ -138,6 +142,27 @@ echo "system_path=${SYSTEM_PATH-<unset>}"
     def test_absent_provider_leaves_steam_default(self):
         values, _, _, _ = self.run_loop(provider_exists=False)
         self.assertEqual(values["provider"], "<unset>")
+
+    RUNTIME = "pv-runtime/steam-runtime-steamrt/steamrt3c_platform_1/files/lib/aarch64-linux-gnu/"
+    TRAY = {"libappindicator.so.1": "libayatana-appindicator.so.1.0.0",
+            "libayatana-indicator.so.7": "libayatana-indicator.so.7.0.0",
+            "libdbusmenu-glib.so.4": "libdbusmenu-glib.so.4.0.12",
+            "libdbusmenu-gtk.so.4": "libdbusmenu-gtk.so.4.0.12"}
+    HOST_TRAY = any(os.path.exists(f"{path}/libappindicator.so.1")
+                    for path in ("/usr/lib64", "/usr/lib/aarch64-linux-gnu", "/usr/lib"))
+
+    @unittest.skipIf(HOST_TRAY, "this host has its own libappindicator.so.1")
+    def test_tray_library_comes_from_the_client_runtime(self):
+        files = [self.RUNTIME + name for name in (*self.TRAY.values(), "libc.so.6")]
+        values, _, _, _ = self.run_loop(runtime_files=files)
+        self.assertTrue(values["client_libs"].endswith("/.local/state/aurora-steam-native4k/tray"))
+        self.assertEqual({k[5:]: v for k, v in values.items() if k.startswith("tray/")}, self.TRAY)
+        self.assertEqual(values["host_libs"], "")
+
+    @unittest.skipIf(HOST_TRAY, "this host has its own libappindicator.so.1")
+    def test_incomplete_tray_libraries_are_not_used(self):
+        values, _, _, _ = self.run_loop(runtime_files=[self.RUNTIME + "libayatana-appindicator.so.1.0.0"])
+        self.assertTrue(values["client_libs"].endswith("/steamrtarm64/libs"))
 
     def test_soft_open_file_limit_is_raised_to_the_hard_limit(self):
         hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]

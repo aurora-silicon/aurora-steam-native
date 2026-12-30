@@ -291,6 +291,29 @@ exec "$AURORA_USERPAGES_LAUNCHER" 4k /bin/bash -c '
  export SYSTEM_LD_LIBRARY_PATH="${LD_LIBRARY_PATH-}" SYSTEM_PATH="$PATH"
  export LD_LIBRARY_PATH="$AURORA_STEAM_ROOT/steamrtarm64:$AURORA_STEAM_ROOT/steamrtarm64/libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
  unset STEAM_RUNTIME STEAM_RUNTIME_LIBRARY_PATH
+ # The client opens libappindicator.so.1 for its tray icon and hands it a GTK 2 menu. Arch has no GTK 2 build, but
+ # the runtime that Valve ships inside the client does. The rest of that runtime must stay out of the library path,
+ # so link only this library and the three it needs. A client update can replace the runtime: link before each start.
+ aurora_client_libs="$LD_LIBRARY_PATH"
+ aurora_tray="${XDG_STATE_HOME:-$HOME/.local/state}/aurora-steam-native4k/tray"
+ aurora_link_tray() {
+  local dir from name file
+  for dir in /usr/lib64 /usr/lib/aarch64-linux-gnu /usr/lib; do
+   [ ! -e "$dir/libappindicator.so.1" ] || return 1
+  done
+  for from in "$AURORA_STEAM_ROOT"/steamrtarm64/pv-runtime/steam-runtime-steamrt/*_platform_*/files/lib/aarch64-linux-gnu; do
+   [ -e "$from" ] || continue
+   mkdir -p -- "$aurora_tray" || return 1
+   for name in libappindicator.so.1 libayatana-indicator.so.7 libdbusmenu-glib.so.4 libdbusmenu-gtk.so.4; do
+    # The files carry their full version. Valve makes the short names when it sets the runtime up.
+    for file in "$from/${name/#libapp/libayatana-app}".*; do
+     [ -f "$file" ] && ln -sfT -- "$file" "$aurora_tray/$name" || continue 3
+    done
+   done
+   return 0
+  done
+  return 1
+ }
  AURORA_CLIENT_PRELOAD_SET=${AURORA_STEAM_CLIENT_PRELOAD+x}
  AURORA_CLIENT_PRELOAD=${AURORA_STEAM_CLIENT_PRELOAD-}
  unset AURORA_STEAM_CLIENT_PRELOAD
@@ -313,6 +336,11 @@ exec "$AURORA_USERPAGES_LAUNCHER" 4k /bin/bash -c '
   AURORA_NATIVE_BINARY="$AURORA_STEAM_ROOT/steamrtarm64/steam"
   [ -x "$AURORA_NATIVE_BINARY" ] || { echo "Native Steam entry missing after update" >&2; exit 2; }
   python3 -c "import pathlib,struct,sys; d=pathlib.Path(sys.argv[1]).open(\"rb\").read(20); assert d[:4]==b\"\\x7fELF\" and d[4:6]==bytes([2,1]) and struct.unpack_from(\"<H\",d,18)[0]==183, \"Steam entry is not ELF64 little-endian AArch64\"" "$AURORA_NATIVE_BINARY"
+  if aurora_link_tray; then
+   export LD_LIBRARY_PATH="$aurora_client_libs:$aurora_tray"
+  else
+   export LD_LIBRARY_PATH="$aurora_client_libs"
+  fi
   # The vendor steam.sh links ~/.steam/bin32 and bin64 to the runtime directories before every start, and
   # Steam builds the LD_PRELOAD of each game of gameoverlayrenderer.so from them (bin64/../steamrtarm64 for arm64).
   # The native entry does not make the links and an update removes them, so redo them before each start.

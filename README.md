@@ -62,6 +62,15 @@ completion and cache reuse on the next launch. A directory on disk alone
 does not establish any of those. Steam controls which games and compatibility
 tools receive pipeline downloads.
 
+## Tray icon
+
+Steam opens `libappindicator.so.1` for its tray icon and gives it a GTK 2 menu.
+On a host without that library, the launcher links the copy that Valve ships
+inside the client, in `steamrtarm64/pv-runtime`, and the three libraries it
+needs into `~/.local/state/aurora-steam-native4k/tray`. That directory goes last
+in the client's library path, and the links are made again before each start.
+The host still needs GTK 2.
+
 ## Remote Play on stateless video decoders
 
 The native ARM64 streaming client looks for a stateful V4L2 decoder. Apple AVD
