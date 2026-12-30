@@ -298,6 +298,7 @@ class FexVkTest(unittest.TestCase):
         self.assertEqual(new_env["PRESSURE_VESSEL_GENERATE_LOCALES"], "0")
         self.assertEqual(new_env["PROTON_USE_XALIA"], "0")
         self.assertEqual(new_env["PROTON_ENABLE_NVAPI"], "0")
+        self.assertEqual(new_env["DOTNET_EnableWriteXorExecute"], "0")
         self.assertEqual(new_env["MESA_VK_WSI_PRESENT_MODE"], "mailbox")
         self.assertEqual(new_env["VKD3D_CONFIG"], "force_host_cached")
         self.assertEqual(new_env["VK_INSTANCE_LAYERS"], "VK_LAYER_USER_custom")
@@ -311,6 +312,7 @@ class FexVkTest(unittest.TestCase):
             PRESSURE_VESSEL_GENERATE_LOCALES="1",
             PROTON_USE_XALIA="1",
             PROTON_ENABLE_NVAPI="1",
+            DOTNET_EnableWriteXorExecute="1",
             MESA_VK_WSI_PRESENT_MODE="fifo",
             VKD3D_CONFIG="dxr",
         )
@@ -319,8 +321,14 @@ class FexVkTest(unittest.TestCase):
         self.assertEqual(new_env["PRESSURE_VESSEL_GENERATE_LOCALES"], "1")
         self.assertEqual(new_env["PROTON_USE_XALIA"], "1")
         self.assertEqual(new_env["PROTON_ENABLE_NVAPI"], "1")
+        self.assertEqual(new_env["DOTNET_EnableWriteXorExecute"], "1")
         self.assertEqual(new_env["MESA_VK_WSI_PRESENT_MODE"], "fifo")
         self.assertEqual(new_env["VKD3D_CONFIG"], "dxr,force_host_cached")
+
+        empty_wx, _ = MOD.prepare_launch_env(
+            self.fex_cmd(), self.base_env(DOTNET_EnableWriteXorExecute=""), host_root=self.host_root
+        )
+        self.assertEqual(empty_wx["DOTNET_EnableWriteXorExecute"], "")
 
         # Opt-outs for VKD3D_CONFIG force_host_cached.
         for opt_env, expected in (
