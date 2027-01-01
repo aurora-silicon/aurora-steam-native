@@ -163,15 +163,17 @@ def descendant_pids(root_pid, proc_root=DEFAULT_PROC_ROOT, exclude_pid=None):
     return result
 
 
-def _combined_affinity(tids, get_affinity):
-    """Return every CPU that at least one of the threads may use."""
-    cpus = set()
+def _current_masks(tids, get_affinity):
+    """Map each CPU mask that one of the threads has to itself, as nothing is pinned yet."""
+    masks = {}
     for tid in tids:
         try:
-            cpus |= get_affinity(tid)
+            mask = frozenset(get_affinity(tid))
         except OSError:
-            pass
-    return cpus
+            continue
+        if mask:
+            masks[mask] = {mask}
+    return masks
 
 
 def pin_descendants_once(
@@ -189,10 +191,14 @@ def pin_descendants_once(
     """Scan all threads of root_pid's descendant processes and apply CPU affinity.
 
     Linux gives a new thread the affinity of the thread that creates it, so a
-    thread without a tier that has exactly a tier's CPUs in a process with pinned
-    threads gets back the CPUs the process's threads had before its first pin.
-    unpinned_masks (PID to CPUs) keeps those between scans. They are not always
-    all CPUs: WINE_CPU_TOPOLOGY can limit a game to exactly one tier.
+    thread without a tier that has exactly a tier's CPUs may be the helper of a
+    pinned thread. It gets back the mask that the threads pinned to that tier had
+    before. It keeps its CPUs when those masks differ, as /proc does not name its
+    creator, or when a thread had exactly the tier's CPUs before the first pin, as
+    with a WINE_CPU_TOPOLOGY of one tier.
+
+    unpinned_masks keeps this between scans. For each PID with a pinned thread it
+    maps a mask to the set of masks that its threads can have had before pinning.
 
     Returns (descendant_count, affinity_change_count). Updates pinned_cache and
     unpinned_masks in place and prunes exited TIDs and PIDs.
@@ -211,6 +217,7 @@ def pin_descendants_once(
         except OSError:
             continue
         tids = [int(entry.name) for entry in task_entries if entry.name.isdigit()]
+        masks = unpinned_masks.get(pid)
         for tid in tids:
             live_tids.add(tid)
             try:
@@ -221,15 +228,21 @@ def pin_descendants_once(
                 continue
             tier = classify_thread(comm)
             try:
-                if tier is not None:
-                    if pid not in unpinned_masks:
-                        unpinned_masks[pid] = _combined_affinity(tids, get_affinity)
-                    set_affinity(tid, super_cpus if tier == "super" else perf_cpus)
-                    actions += 1
-                elif unpinned_masks.get(pid):
-                    cpus = get_affinity(tid)
-                    if cpus in (super_cpus, perf_cpus) and cpus != unpinned_masks[pid]:
-                        set_affinity(tid, unpinned_masks[pid])
+                if tier is not None or masks is not None:
+                    if masks is None:
+                        masks = _current_masks(tids, get_affinity)
+                    cpus = frozenset(get_affinity(tid))
+                    if not cpus:
+                        continue
+                    before = masks.get(cpus, {cpus})
+                    if tier is not None:
+                        target = frozenset(super_cpus if tier == "super" else perf_cpus)
+                        set_affinity(tid, target)
+                        actions += 1
+                        masks[target] = masks.get(target, set()) | before
+                        unpinned_masks[pid] = masks
+                    elif len(before) == 1 and cpus not in before:
+                        set_affinity(tid, next(iter(before)))
                         actions += 1
                 pinned_cache[tid] = comm
             except OSError:
@@ -254,6 +267,7 @@ def run_pinner(
     *,
     sysfs_cpu_root=DEFAULT_SYSFS_CPU_ROOT,
     proc_root=DEFAULT_PROC_ROOT,
+    get_affinity=os.sched_getaffinity,
     set_affinity=os.sched_setaffinity,
     poll_idle=1.5,
     poll_active=5.0,
@@ -292,6 +306,7 @@ def run_pinner(
                 pinned_cache,
                 unpinned_masks=unpinned_masks,
                 proc_root=proc_root,
+                get_affinity=get_affinity,
                 set_affinity=set_affinity,
                 exclude_pid=exclude_pid,
             )

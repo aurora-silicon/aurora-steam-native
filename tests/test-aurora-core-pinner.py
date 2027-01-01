@@ -14,6 +14,7 @@ import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).parents[1]
 PINNER = ROOT / "libexec/aurora-core-pinner"
@@ -31,6 +32,10 @@ def load_module(name, path):
 
 MOD = load_module("aurora_core_pinner", PINNER)
 CLI = load_module("aurora_core_pin", WRAPPER)
+
+# The CPUs of the made-up games.
+SUPER, PERF = {8, 9, 10, 11}, set(range(8))
+EVERY = SUPER | PERF
 
 
 def make_sysfs_cpus(root, freq_map):
@@ -174,9 +179,15 @@ class CorePinnerTest(unittest.TestCase):
         super_cpus = {12, 13, 14, 15, 16, 17}
         perf_cpus = set(range(12))
         calls = []
+        # Only the threads above: a question about any other TID is a KeyError.
+        masks = {tid: super_cpus | perf_cpus for tid in (1000, 1010, *range(1020, 1036))}
+
+        def fake_getaffinity(tid):
+            return set(masks[tid])
 
         def fake_setaffinity(tid, cpus):
             calls.append((tid, set(cpus)))
+            masks[tid] = set(cpus)
 
         cache = {}
         n_pids, actions = MOD.pin_descendants_once(
@@ -185,6 +196,7 @@ class CorePinnerTest(unittest.TestCase):
             perf_cpus,
             cache,
             proc_root=proc_root,
+            get_affinity=fake_getaffinity,
             set_affinity=fake_setaffinity,
             exclude_pid=9999,
         )
@@ -208,6 +220,7 @@ class CorePinnerTest(unittest.TestCase):
             perf_cpus,
             cache,
             proc_root=proc_root,
+            get_affinity=fake_getaffinity,
             set_affinity=fake_setaffinity,
             exclude_pid=9999,
         )
@@ -223,6 +236,7 @@ class CorePinnerTest(unittest.TestCase):
             perf_cpus,
             cache,
             proc_root=proc_root,
+            get_affinity=fake_getaffinity,
             set_affinity=fake_setaffinity,
             exclude_pid=9999,
         )
@@ -238,46 +252,129 @@ class CorePinnerTest(unittest.TestCase):
         with subprocess.Popen(
             [sys.executable, "-c", GAME, ",".join(map(str, top)), "20"], stdout=subprocess.PIPE, text=True
         ) as game:
-            with subprocess.Popen(
-                [sys.executable, "-B", "-c", RUN_WITH_CPUS, str(PINNER), str(cpus), str(game.pid), "--poll-idle", "0.05",
-                 "--poll-active", "0.05"]
-            ) as pinner:
-                out, _ = game.communicate(timeout=60)
-                self.assertEqual(pinner.wait(timeout=60), 0)
+            try:
+                with subprocess.Popen(
+                    [sys.executable, "-B", "-c", RUN_WITH_CPUS, str(PINNER), str(cpus), str(game.pid), "--poll-idle", "0.05",
+                     "--poll-active", "0.05"]
+                ) as pinner:
+                    try:
+                        out, _ = game.communicate(timeout=60)
+                        self.assertEqual(pinner.wait(timeout=60), 0)
+                    finally:
+                        pinner.kill()
+            finally:
+                game.kill()
         self.assertEqual(out.strip(), f"{top} {every}")
 
-    def test_helpers_get_back_the_cpus_the_process_had(self):
-        super_cpus, perf_cpus = {8, 9, 10, 11}, set(range(8))
-        everything = super_cpus | perf_cpus
-        # What the process had, a helper's CPUs when it is first seen, and after the scan.
+    def fake_game(self, name, threads):
+        """A game with threads of TID: (comm, CPUs). Returns their live masks, the kept state, and scan(get, set)."""
+        proc_root, masks, cache, unpinned = self.root / name, {}, {}, {}
+
+        def add(threads):
+            add_proc(proc_root, 100, 1, "game", {tid: comm for tid, (comm, _) in threads.items()})
+            masks.update({tid: set(cpus) for tid, (_, cpus) in threads.items()})
+
+        def scan(get_affinity=lambda tid: set(masks[tid]), set_affinity=lambda tid, cpus: masks.update({tid: set(cpus)})):
+            MOD.pin_descendants_once(
+                100, SUPER, PERF, cache, unpinned_masks=unpinned, proc_root=proc_root,
+                get_affinity=get_affinity, set_affinity=set_affinity)
+
+        add(threads)
+        return masks, unpinned, add, scan
+
+    def test_helpers_get_back_the_cpus_of_the_pinned_threads(self):
+        # What the two pinned threads had, a helper's CPUs when it is first seen, and after the scan.
         cases = {
-            "no limit, from a Super thread": (everything, super_cpus, everything),
-            "no limit, from a Performance thread": (everything, perf_cpus, everything),
-            "no limit, its own choice": (everything, {2, 3}, {2, 3}),
-            "limited to the Performance cores": (perf_cpus, perf_cpus, perf_cpus),
-            "limited, from a Super thread": (perf_cpus, super_cpus, perf_cpus),
+            "no limit, from a Super thread": (EVERY, EVERY, SUPER, EVERY),
+            "no limit, from a Performance thread": (EVERY, EVERY, PERF, EVERY),
+            "no limit, its own choice": (EVERY, EVERY, {2, 3}, {2, 3}),
+            "limited to the Performance cores": (PERF, PERF, PERF, PERF),
+            "limited, from a Super thread": (PERF, PERF, SUPER, PERF),
+            "the render thread was narrowed": ({6, 7}, EVERY, SUPER, {6, 7}),
+            "the other thread was narrowed": (EVERY, {6, 7}, SUPER, EVERY),
         }
-        for number, (case, (had, inherited, expected)) in enumerate(cases.items()):
+        for case, (render, worker, inherited, expected) in cases.items():
             with self.subTest(case):
-                proc_root = self.root / str(number)
-                add_proc(proc_root, 100, 1, "game", {100: "game", 101: "vkd3d_queue", 102: "wine_threadpool"})
-                # Wine or the game can have narrowed the thread that is pinned first.
-                masks = {100: had, 101: {7}, 102: had}
-                cache, unpinned = {}, {}
-
-                def scan():
-                    MOD.pin_descendants_once(
-                        100, super_cpus, perf_cpus, cache, unpinned_masks=unpinned, proc_root=proc_root,
-                        get_affinity=lambda tid: set(masks[tid]), set_affinity=lambda tid, cpus: masks.update({tid: set(cpus)}))
-
+                masks, unpinned, add, scan = self.fake_game(
+                    case, {100: ("game", EVERY), 101: ("vkd3d_queue", render), 102: ("wine_threadpool", worker)})
                 scan()
-                add_proc(proc_root, 100, 1, "game", {103: "LateHelper"})
-                masks[103] = inherited
+                add({103: ("LateHelper", inherited)})
                 scan()
-                self.assertEqual(masks, {100: had, 101: super_cpus, 102: perf_cpus, 103: expected})
-                shutil.rmtree(proc_root / "100")
+                self.assertEqual(masks, {100: EVERY, 101: SUPER, 102: PERF, 103: expected})
+                shutil.rmtree(self.root / case / "100")
                 scan()
                 self.assertEqual(unpinned, {})
+
+    def test_native_thread_with_all_cpus_does_not_lift_the_wine_limit(self):
+        # WINE_CPU_TOPOLOGY is all Performance cores. Wine's threads have those, a driver's own threads have every CPU.
+        # A native thread with a listed name makes the creator of LateHelper unclear, so that one stays.
+        for native, native_after, helper_after in (("mesa:disk$0", EVERY, PERF), ("wine_threadpool", PERF, SUPER)):
+            with self.subTest(native):
+                masks, _, add, scan = self.fake_game(
+                    native, {100: ("game.exe", PERF), 101: (native, EVERY), 102: ("UnnamedWorker", PERF)})
+                scan()
+                add({103: ("GameThread", PERF), 104: ("wine_threadpool", PERF)})
+                scan()
+                add({105: ("LateWorker", PERF), 106: ("LateHelper", SUPER)})
+                (self.root / native / "100/task/102/comm").write_text("RenamedWorker\n")
+                scan()
+                self.assertEqual(masks, {
+                    100: PERF, 101: native_after, 102: PERF, 103: SUPER, 104: PERF, 105: PERF, 106: helper_after})
+
+    def test_helper_stays_when_its_creator_is_unclear(self):
+        masks, _, add, scan = self.fake_game("game", {100: ("GameThread", EVERY), 101: ("vkd3d_queue", {6, 7})})
+        scan()
+        add({102: ("LateHelper", SUPER)})
+        scan()
+        self.assertEqual(masks[102], SUPER)
+
+    def test_listed_thread_of_a_pinned_thread_passes_on_the_cpus_from_before(self):
+        masks, _, add, scan = self.fake_game("game", {100: ("GameThread", EVERY)})
+        scan()
+        add({101: ("RenderThread 0", SUPER), 102: ("Background Work", SUPER)})
+        scan()
+        add({103: ("LateHelper", SUPER), 104: ("LateHelper", PERF)})
+        scan()
+        self.assertEqual(masks, {100: SUPER, 101: SUPER, 102: PERF, 103: EVERY, 104: EVERY})
+
+    def test_nothing_is_kept_until_a_thread_is_pinned(self):
+        def refuse(*_):
+            raise OSError("refused")
+
+        failures = {
+            "set refused": {"set_affinity": refuse},
+            "get refused": {"get_affinity": refuse},
+            "get empty": {"get_affinity": lambda _: set()},
+        }
+        for case, failure in failures.items():
+            with self.subTest(case):
+                masks, unpinned, add, scan = self.fake_game(case, {100: ("game", EVERY), 101: ("vkd3d_queue", EVERY)})
+                scan(**failure)
+                self.assertEqual(unpinned, {})
+                # No thread is pinned, so this one chose its CPUs itself.
+                add({102: ("OwnChoice", PERF)})
+                scan(**failure)
+                self.assertEqual(masks, {100: EVERY, 101: EVERY, 102: PERF})
+                # The next scan that works pins the thread and keeps what it had.
+                scan()
+                add({103: ("LateHelper", SUPER)})
+                scan()
+                self.assertEqual(masks, {100: EVERY, 101: SUPER, 102: PERF, 103: EVERY})
+
+    def test_run_pinner_asks_only_the_given_functions(self):
+        cpus = make_sysfs_cpus(self.root, {cpu: 4608000 if cpu in SUPER else 4380000 for cpu in EVERY})
+        masks, _, add, _ = self.fake_game("game", {100: ("GameThread", EVERY)})
+
+        def set_affinity(tid, mask):
+            masks[tid] = set(mask)
+            if tid == 100:
+                add({101: ("LateHelper", mask)})
+
+        with mock.patch.object(MOD.signal, "signal"):
+            MOD.run_pinner(
+                100, sysfs_cpu_root=cpus, proc_root=self.root / "game", get_affinity=lambda tid: set(masks[tid]),
+                set_affinity=set_affinity, poll_idle=0, poll_active=0, max_iterations=2)
+        self.assertEqual(masks, {100: SUPER, 101: EVERY})
 
     def test_pinner_exits_cleanly_when_parent_exits(self):
         # Launch a short-lived parent process and verify the real pinner exits automatically.
