@@ -72,6 +72,37 @@ pinner.run_pinner.__kwdefaults__["sysfs_cpu_root"] = pathlib.Path(sys.argv[2])
 sys.exit(pinner.main(sys.argv[3:]))
 """
 
+# A game for the real kernel: its render thread starts a helper once the pinner has pinned it. It prints the CPUs of
+# the render thread and the helper when the helper has all CPUs again, or after the time limit. SUPER LIMIT
+GAME = """
+import os, sys, threading, time
+def name(text):
+    with open(f"/proc/self/task/{threading.get_native_id()}/comm", "w") as comm:
+        comm.write(text)
+def until(good):
+    deadline = time.monotonic() + float(sys.argv[2])
+    while not good() and time.monotonic() < deadline:
+        time.sleep(0.01)
+def cpus():
+    return os.sched_getaffinity(threading.get_native_id())
+every, top, seen = os.sched_getaffinity(0), {int(cpu) for cpu in sys.argv[1].split(",")}, {}
+def helper():
+    name("LateHelper")
+    until(lambda: cpus() == every)
+    seen["helper"] = cpus()
+def render():
+    name("vkd3d_queue")
+    until(lambda: cpus() == top)
+    child = threading.Thread(target=helper)
+    child.start()
+    child.join()
+    seen["render"] = cpus()
+thread = threading.Thread(target=render)
+thread.start()
+thread.join()
+print(sorted(seen["render"]), sorted(seen["helper"]))
+"""
+
 
 class CorePinnerTest(unittest.TestCase):
     def setUp(self):
@@ -198,6 +229,55 @@ class CorePinnerTest(unittest.TestCase):
         self.assertEqual(actions3, 1)
         self.assertEqual(calls, [(1035, super_cpus)])
         self.assertNotIn(1029, cache)
+
+    @unittest.skipUnless(len(os.sched_getaffinity(0)) >= 2 * MOD.MIN_TIER_CORES, "needs two groups of CPUs")
+    def test_helper_of_a_pinned_thread_is_not_pinned(self):
+        every = sorted(os.sched_getaffinity(0))
+        top = every[:MOD.MIN_TIER_CORES]
+        cpus = make_sysfs_cpus(self.root, {cpu: 4608000 if cpu in top else 4380000 for cpu in every})
+        with subprocess.Popen(
+            [sys.executable, "-c", GAME, ",".join(map(str, top)), "20"], stdout=subprocess.PIPE, text=True
+        ) as game:
+            with subprocess.Popen(
+                [sys.executable, "-B", "-c", RUN_WITH_CPUS, str(PINNER), str(cpus), str(game.pid), "--poll-idle", "0.05",
+                 "--poll-active", "0.05"]
+            ) as pinner:
+                out, _ = game.communicate(timeout=60)
+                self.assertEqual(pinner.wait(timeout=60), 0)
+        self.assertEqual(out.strip(), f"{top} {every}")
+
+    def test_helpers_get_back_the_cpus_the_process_had(self):
+        super_cpus, perf_cpus = {8, 9, 10, 11}, set(range(8))
+        everything = super_cpus | perf_cpus
+        # What the process had, a helper's CPUs when it is first seen, and after the scan.
+        cases = {
+            "no limit, from a Super thread": (everything, super_cpus, everything),
+            "no limit, from a Performance thread": (everything, perf_cpus, everything),
+            "no limit, its own choice": (everything, {2, 3}, {2, 3}),
+            "limited to the Performance cores": (perf_cpus, perf_cpus, perf_cpus),
+            "limited, from a Super thread": (perf_cpus, super_cpus, perf_cpus),
+        }
+        for number, (case, (had, inherited, expected)) in enumerate(cases.items()):
+            with self.subTest(case):
+                proc_root = self.root / str(number)
+                add_proc(proc_root, 100, 1, "game", {100: "game", 101: "vkd3d_queue", 102: "wine_threadpool"})
+                # Wine or the game can have narrowed the thread that is pinned first.
+                masks = {100: had, 101: {7}, 102: had}
+                cache, unpinned = {}, {}
+
+                def scan():
+                    MOD.pin_descendants_once(
+                        100, super_cpus, perf_cpus, cache, unpinned_masks=unpinned, proc_root=proc_root,
+                        get_affinity=lambda tid: set(masks[tid]), set_affinity=lambda tid, cpus: masks.update({tid: set(cpus)}))
+
+                scan()
+                add_proc(proc_root, 100, 1, "game", {103: "LateHelper"})
+                masks[103] = inherited
+                scan()
+                self.assertEqual(masks, {100: had, 101: super_cpus, 102: perf_cpus, 103: expected})
+                shutil.rmtree(proc_root / "100")
+                scan()
+                self.assertEqual(unpinned, {})
 
     def test_pinner_exits_cleanly_when_parent_exits(self):
         # Launch a short-lived parent process and verify the real pinner exits automatically.
