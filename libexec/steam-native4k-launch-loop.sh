@@ -217,6 +217,14 @@ if [[ "$aurora_libexec" != *[[:space:]:]* ]] && [ -x "$AURORA_STEAM_ROOT/steamrt
  aurora_preload=${AURORA_STEAM_CLIENT_PRELOAD:-${LD_PRELOAD:-}}
  export AURORA_STEAM_CLIENT_PRELOAD="${aurora_preload:+$aurora_preload:}$aurora_libexec/remote-play.so"
 fi
+# Route the ARM64 Steam client's stubbed VGUI_Surface040::OpenFileDialog to the
+# host XDG Desktop Portal before the cache adapter. It removes only itself from
+# LD_PRELOAD so children never inherit it and steam-shader-cache.so stays last.
+if [[ "$aurora_libexec" != *[[:space:]:]* ]] && [ -f "$AURORA_STEAM_ROOT/steamrtarm64/vgui2_s.so" ] &&
+   [ -r "$aurora_libexec/steam-file-dialog.so" ]; then
+ aurora_preload=${AURORA_STEAM_CLIENT_PRELOAD:-${LD_PRELOAD:-}}
+ export AURORA_STEAM_CLIENT_PRELOAD="${aurora_preload:+$aurora_preload:}$aurora_libexec/steam-file-dialog.so"
+fi
 # Keep the cache adapter last. It removes its own entry before the client
 # starts any child processes, leaving the existing preloads in order.
 if [[ "$aurora_libexec" != *[[:space:]:]* ]] && [ -f "$AURORA_STEAM_ROOT/steamrtarm64/fossilize_replay" ] &&

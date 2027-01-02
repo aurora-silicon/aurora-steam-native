@@ -363,9 +363,9 @@ def install_launcher(root, prefix, home):
     if all((HERE / path).is_file() for path in bridge):
         for path in bridge:
             install_file(HERE / path, prefix / path, 0o755)
-    adapter = Path('libexec/steam-shader-cache.so')
-    if (HERE / adapter).is_file():
-        install_file(HERE / adapter, prefix / adapter, 0o755)
+    for adapter in (Path('libexec/steam-file-dialog.so'), Path('libexec/steam-shader-cache.so')):
+        if (HERE / adapter).is_file():
+            install_file(HERE / adapter, prefix / adapter, 0o755)
     apps = prefix / 'share/applications'
     # Desktop sessions do not always have ~/.local/bin on PATH: use the absolute path.
     wrapper = str((prefix / 'bin/steam-native4k').absolute())

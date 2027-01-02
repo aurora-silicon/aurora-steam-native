@@ -197,12 +197,24 @@ echo "system_path=${SYSTEM_PATH-<unset>}"
     def test_shader_cache_preload_is_last_and_client_only(self):
         values, _, _, png = self.run_loop(
             libpng="fake", caller_preload="/opt/other.so",
-            bridge=("remote-play.so", "remote-play-va.so", "steam-shader-cache.so"),
-            runtime_files=("fossilize_replay",))
+            bridge=("remote-play.so", "remote-play-va.so", "steam-file-dialog.so", "steam-shader-cache.so"),
+            runtime_files=("vgui2_s.so", "fossilize_replay"))
         lib = Path(png).parent
-        self.assertEqual(values["preload"], f"{png}:/opt/other.so:{lib}/remote-play.so:{lib}/steam-shader-cache.so")
+        self.assertEqual(
+            values["preload"],
+            f"{png}:/opt/other.so:{lib}/remote-play.so:{lib}/steam-file-dialog.so:{lib}/steam-shader-cache.so",
+        )
         self.assertEqual(values["launcher_preload"], "/opt/other.so")
         self.assertEqual(values["check_preload"], "/opt/other.so")
+
+    def test_file_dialog_preload_works_alone_and_requires_vgui2(self):
+        values, _, _, _ = self.run_loop(libpng="", bridge=("steam-file-dialog.so",),
+                                        runtime_files=("vgui2_s.so",))
+        self.assertTrue(values["preload"].endswith("/steam-file-dialog.so"))
+        self.assertNotIn(":", values["preload"])
+        values, _, _, _ = self.run_loop(libpng="", bridge=("steam-file-dialog.so",),
+                                        runtime_files=())
+        self.assertEqual(values["preload"], "<unset>")
 
     def test_shader_cache_preload_needs_no_other_bridge(self):
         values, _, _, _ = self.run_loop(libpng="", bridge=("steam-shader-cache.so",),

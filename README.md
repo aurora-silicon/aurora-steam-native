@@ -71,6 +71,25 @@ needs into `~/.local/state/aurora-steam-native4k/tray`. That directory goes last
 in the client's library path, and the links are made again before each start.
 The host still needs GTK 2.
 
+## Native file picker (XDG Desktop Portal)
+
+Valve's native ARM64 Steam client ships `steamui.so` with only
+`CFallbackFileOpenDialog`, which delegates to `VGUI_Surface040::OpenFileDialog`
+in `steamrtarm64/vgui2_s.so` where slot 175 is a stub returning `false`.
+Build the file dialog adapter with a native C compiler before installing or
+refreshing the launcher.
+
+    make -C file-dialog check
+    make -C file-dialog install libexecdir="$PWD/libexec"
+
+Distribution packages should build for aarch64 and run
+`make -C file-dialog install DESTDIR=… libexecdir=…` with the directory
+containing `steam-native4k-launch-loop.sh`. The adapter links only against libc,
+loads `libgio-2.0.so.0` dynamically at runtime, patches only the verified
+return-false stub in `steamrtarm64/vgui2_s.so` inside `steamrtarm64/steam`,
+and removes itself from `LD_PRELOAD` before Steam starts children. Remove
+`steam-file-dialog.so` beside the launch loop and restart Steam to disable it.
+
 ## Remote Play on stateless video decoders
 
 The native ARM64 streaming client looks for a stateful V4L2 decoder. Apple AVD
