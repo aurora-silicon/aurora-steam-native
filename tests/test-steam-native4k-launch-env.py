@@ -66,6 +66,7 @@ echo "system_path=${SYSTEM_PATH-<unset>}"
                                 " echo \"pv_locales=${PRESSURE_VESSEL_GENERATE_LOCALES-<unset>}\";"
                                 " echo \"proton_xalia=${PROTON_USE_XALIA-<unset>}\";"
                                 " echo \"proton_nvapi=${PROTON_ENABLE_NVAPI-<unset>}\";"
+                                " echo \"dotnet_wx=${DOTNET_EnableWriteXorExecute-<unset>}\";"
                                 " echo \"vkd3d_config=${VKD3D_CONFIG-<unset>}\";"
                                 " echo \"launcher=${AURORA_USERPAGES_LAUNCHER-<unset>}\";"
                                 " echo \"umask=$(umask)\";"
@@ -384,6 +385,7 @@ echo "system_path=${SYSTEM_PATH-<unset>}"
         self.assertEqual(default_values["pv_locales"], "0")
         self.assertEqual(default_values["proton_xalia"], "0")
         self.assertEqual(default_values["proton_nvapi"], "0")
+        self.assertEqual(default_values["dotnet_wx"], "0")
         self.assertEqual(default_values["vkd3d_config"], "force_host_cached")
 
         overridden, _, _, _ = self.run_loop(extra_env={
@@ -391,13 +393,18 @@ echo "system_path=${SYSTEM_PATH-<unset>}"
             "PRESSURE_VESSEL_GENERATE_LOCALES": "1",
             "PROTON_USE_XALIA": "1",
             "PROTON_ENABLE_NVAPI": "1",
+            "DOTNET_EnableWriteXorExecute": "1",
             "VKD3D_CONFIG": "dxr,nodxr12",
         })
         self.assertEqual(overridden["fex_disabletelemetry"], "0")
         self.assertEqual(overridden["pv_locales"], "1")
         self.assertEqual(overridden["proton_xalia"], "1")
         self.assertEqual(overridden["proton_nvapi"], "1")
+        self.assertEqual(overridden["dotnet_wx"], "1")
         self.assertEqual(overridden["vkd3d_config"], "dxr,nodxr12,force_host_cached")
+
+        empty_dotnet_wx, _, _, _ = self.run_loop(extra_env={"DOTNET_EnableWriteXorExecute": ""})
+        self.assertEqual(empty_dotnet_wx["dotnet_wx"], "")
 
         # Already present, empty opt-out, no_force_host_cached, and kill switch are respected.
         dedup, _, _, _ = self.run_loop(extra_env={"VKD3D_CONFIG": "dxr,force_host_cached"})

@@ -84,6 +84,14 @@ export FEX_DISABLETELEMETRY=${FEX_DISABLETELEMETRY-1}
 export PRESSURE_VESSEL_GENERATE_LOCALES=${PRESSURE_VESSEL_GENERATE_LOCALES-0}
 export PROTON_USE_XALIA=${PROTON_USE_XALIA-0}
 export PROTON_ENABLE_NVAPI=${PROTON_ENABLE_NVAPI-0}
+# 32-bit .NET CoreCLR dual-maps JIT/stub code across separate RX and RW views;
+# libwow64fex's mtrack watches only the executable view, hanging on startup
+# (aurora-steam-native#110). Steam starts before any per-game PE is known, so
+# default W^X dual-mapping off for the session while GE-Proton11-9's unpatched
+# proton script is in use (removable once Aurora Proton ships 32-bit-only PE
+# detection or FEX fixes aliased views); callers override with
+# DOTNET_EnableWriteXorExecute=1 (or empty).
+export DOTNET_EnableWriteXorExecute=${DOTNET_EnableWriteXorExecute-0}
 # Apple Silicon uses unified coherent memory (UMA): keep vkd3d-proton host
 # allocations cached unless the caller opted out (VKD3D_CONFIG="" or
 # AURORA_VKD3D_FORCE_HOST_CACHED=0 or no_force_host_cached).

@@ -28,6 +28,47 @@ export WINESERVER="$TOOL/files/bin-arm64/wineserver"
 # counters, which allocates per-thread SHM stats and instruments every game by
 # default. Disable it unless the caller opts in with FEX_PROFILESTATS=1.
 export FEX_PROFILESTATS=${FEX_PROFILESTATS-0}
+# 32-bit .NET CoreCLR dual-maps JIT/stub code across separate RX and RW views;
+# libwow64fex's mtrack watches only the executable view, causing a hang at first
+# startup (aurora-steam-native#110). Disable W^X dual-mapping by default for
+# 32-bit x86 PE targets (IMAGE_FILE_MACHINE_I386 = 0x014c) until FEX handles
+# aliased writable views; callers override with DOTNET_EnableWriteXorExecute=1
+# (or empty).
+if [ -z "${DOTNET_EnableWriteXorExecute+x}" ] && [ "$#" -ge 2 ]; then
+  case "$1" in
+    run|waitforexitandrun|runinprefix)
+      if /usr/bin/python3 -c '
+import os, sys
+prefix = os.path.join(os.environ.get("STEAM_COMPAT_DATA_PATH", ""), "pfx") if os.environ.get("STEAM_COMPAT_DATA_PATH") else ""
+target = None
+for arg in sys.argv[1:]:
+    if not arg or arg == "--" or arg.startswith("-"):
+        continue
+    if os.path.isfile(arg):
+        target = arg
+    elif len(arg) >= 3 and arg[1] == ":" and arg[2] in ("\\", "/") and arg[0].isalpha():
+        drive, rest = arg[0].lower(), arg[3:].replace("\\", "/")
+        cands = ([os.path.join(prefix, "dosdevices", drive + ":", rest)] if prefix else []) + (["/" + rest.lstrip("/")] if drive == "z" else [])
+        target = next((c for c in cands if os.path.isfile(c)), None)
+    break
+if not target:
+    sys.exit(1)
+try:
+    with open(target, "rb") as f:
+        dos = f.read(64)
+        if len(dos) < 64 or dos[:2] != b"MZ":
+            sys.exit(1)
+        f.seek(int.from_bytes(dos[60:64], "little"))
+        hdr = f.read(6)
+        sys.exit(0 if len(hdr) == 6 and hdr[:4] == b"PE\0\0" and int.from_bytes(hdr[4:6], "little") == 0x014c else 1)
+except OSError:
+    sys.exit(1)
+' "${@:2}"; then
+        export DOTNET_EnableWriteXorExecute=0
+      fi
+      ;;
+  esac
+fi
 # GE configures its Wine library directories and native FEX bridges. Keep its
 # normal CLI/Steam environment and use the session's public graphics drivers.
 exec "$AURORA_USERPAGES_LAUNCHER" 4k /usr/bin/python3 "$TOOL/proton" "$@"
