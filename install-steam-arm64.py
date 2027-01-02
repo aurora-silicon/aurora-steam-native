@@ -363,6 +363,9 @@ def install_launcher(root, prefix, home):
     if all((HERE / path).is_file() for path in bridge):
         for path in bridge:
             install_file(HERE / path, prefix / path, 0o755)
+    quarantine = Path('libexec/steam-realloc-quarantine.so')
+    if (HERE / quarantine).is_file():
+        install_file(HERE / quarantine, prefix / quarantine, 0o755)
     adapter = Path('libexec/steam-shader-cache.so')
     if (HERE / adapter).is_file():
         install_file(HERE / adapter, prefix / adapter, 0o755)

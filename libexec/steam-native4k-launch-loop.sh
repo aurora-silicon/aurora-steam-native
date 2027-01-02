@@ -217,6 +217,14 @@ if [[ "$aurora_libexec" != *[[:space:]:]* ]] && [ -x "$AURORA_STEAM_ROOT/steamrt
  aurora_preload=${AURORA_STEAM_CLIENT_PRELOAD:-${LD_PRELOAD:-}}
  export AURORA_STEAM_CLIENT_PRELOAD="${aurora_preload:+$aurora_preload:}$aurora_libexec/remote-play.so"
 fi
+# Quarantine small buffers moved or freed by realloc() in steamrtarm64/steam
+# to avoid a client use-after-free in BStartUpdateDepotsJob() that corrupts
+# glibc 2.41+ smallbin/tcache metadata when starting downloads (aurora-steam-native#94).
+# Strips itself from LD_PRELOAD before Steam starts child processes.
+if [[ "$aurora_libexec" != *[[:space:]:]* ]] && [ -r "$aurora_libexec/steam-realloc-quarantine.so" ]; then
+ aurora_preload=${AURORA_STEAM_CLIENT_PRELOAD:-${LD_PRELOAD:-}}
+ export AURORA_STEAM_CLIENT_PRELOAD="${aurora_preload:+$aurora_preload:}$aurora_libexec/steam-realloc-quarantine.so"
+fi
 # Keep the cache adapter last. It removes its own entry before the client
 # starts any child processes, leaving the existing preloads in order.
 if [[ "$aurora_libexec" != *[[:space:]:]* ]] && [ -f "$AURORA_STEAM_ROOT/steamrtarm64/fossilize_replay" ] &&

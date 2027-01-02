@@ -62,6 +62,35 @@ completion and cache reuse on the next launch. A directory on disk alone
 does not establish any of those. Steam controls which games and compatibility
 tools receive pipeline downloads.
 
+## Download scheduler realloc quarantine (glibc 2.41+)
+
+Valve's 64-bit native Steam client has a use-after-free in
+`steamclient.so`'s `BStartUpdateDepotsJob()` when starting a game install
+before a required dependency app (such as `SteamLinuxRuntime_4-arm64`, AppID
+`4185400`) is installed: growing the download scheduler's `CUtlLinkedList` via
+`realloc()` frees the old buffer while the caller still writes to offset `+8`
+of the stale entry, corrupting glibc 2.41+ smallbin/tcache metadata and
+triggering `free(): chunks in smallbin corrupted` or a self-deadlock inside
+`crashhandler.so` (ValveSoftware/steam-for-linux#13937,
+aurora-silicon/aurora-steam-native#94).
+
+Build and install the client-only quarantine shim before installing or
+refreshing the launcher:
+
+    make -C realloc-quarantine check
+    make -C realloc-quarantine install libexecdir="$PWD/libexec"
+
+Distribution packages should build for aarch64 and run
+`make -C realloc-quarantine install DESTDIR=… libexecdir=…` with the directory
+containing `steam-native4k-launch-loop.sh`.
+
+The library links only against libc (`-ldl -pthread`), activates strictly
+inside `steamrtarm64/steam`, keeps small buffers (`<= 2 KiB`) moved or freed
+by `realloc()` in a bounded 4096-slot FIFO ring before returning them to
+glibc, strips itself from `LD_PRELOAD` before Steam starts child processes,
+and disables itself in forked children. Remove `steam-realloc-quarantine.so`
+beside the launch loop and restart Steam to restore stock `realloc()`.
+
 ## Tray icon
 
 Steam opens `libappindicator.so.1` for its tray icon and gives it a GTK 2 menu.
