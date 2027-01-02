@@ -1,0 +1,22 @@
+name: Thread HighQoS tests
+
+on:
+  pull_request:
+    paths:
+      - proton/vkd3d-latency-critical-threads.patch
+      - proton/wine-thread-high-qos.patch
+      - tests/test-thread-high-qos.py
+      - .github/workflows/thread-high-qos.yml
+
+permissions:
+  contents: read
+
+jobs:
+  high-qos:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 tests/test-thread-high-qos.py -v

@@ -14,7 +14,7 @@ index 95aa4283..dd96db71 100644
  {
      VKD3D_APPLICATION_ENGINE_CLASS_UNKNOWN = 0,
 diff --git a/libs/vkd3d-common/platform.c b/libs/vkd3d-common/platform.c
-index e93cbf74..a79a987d 100644
+index e93cbf74..b4a216f3 100644
 --- a/libs/vkd3d-common/platform.c
 +++ b/libs/vkd3d-common/platform.c
 @@ -20,6 +20,7 @@
@@ -25,7 +25,7 @@ index e93cbf74..a79a987d 100644
  
  #include <assert.h>
  #include <stdio.h>
-@@ -458,3 +459,69 @@ bool vkd3d_get_env_var(const char *name, char *value, size_t value_size)
+@@ -458,3 +459,107 @@ bool vkd3d_get_env_var(const char *name, char *value, size_t value_size)
  }
  
  #endif
@@ -86,6 +86,44 @@ index e93cbf74..a79a987d 100644
 +
 +    if (!vkd3d_atomic_uint32_exchange_explicit(&reported, 1, vkd3d_memory_order_relaxed))
 +        INFO("Could not mark internal threads latency-critical, errno %d.\n", errno);
++}
++
++#elif defined(_WIN32)
++
++/* THREAD_POWER_THROTTLING_STATE and its constants, for Windows 10 version 1709 and
++ * later. Spelled out because the build targets an older _WIN32_WINNT. */
++struct vkd3d_thread_power_throttling_state
++{
++    ULONG version;
++    ULONG control_mask;
++    ULONG state_mask;
++};
++
++#define VKD3D_THREAD_POWER_THROTTLING 3
++#define VKD3D_THREAD_POWER_THROTTLING_CURRENT_VERSION 1
++#define VKD3D_THREAD_POWER_THROTTLING_EXECUTION_SPEED 0x1
++
++typedef BOOL (WINAPI *PFN_vkd3d_SetThreadInformation)(HANDLE, int, void *, DWORD);
++
++void vkd3d_set_thread_latency_critical(void)
++{
++    struct vkd3d_thread_power_throttling_state state;
++    PFN_vkd3d_SetThreadInformation set_thread_information;
++    HMODULE module;
++
++    /* Turning execution speed throttling off marks the thread HighQoS: Windows then
++     * prefers performance cores for it, however little it runs. Wine passes the request
++     * on to the host scheduler if it supports that, and ignores it otherwise. */
++    state.version = VKD3D_THREAD_POWER_THROTTLING_CURRENT_VERSION;
++    state.control_mask = VKD3D_THREAD_POWER_THROTTLING_EXECUTION_SPEED;
++    state.state_mask = 0;
++
++    if (!(module = GetModuleHandleA("kernel32.dll")))
++        return;
++    if (!(set_thread_information = (void *)GetProcAddress(module, "SetThreadInformation")))
++        return;
++    if (!set_thread_information(GetCurrentThread(), VKD3D_THREAD_POWER_THROTTLING, &state, sizeof(state)))
++        INFO("Could not mark internal threads latency-critical, error %u.\n", (unsigned int)GetLastError());
 +}
 +
 +#else
