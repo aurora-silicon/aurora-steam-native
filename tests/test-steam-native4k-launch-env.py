@@ -63,6 +63,8 @@ echo "system_path=${SYSTEM_PATH-<unset>}"
                                 " echo \"pv_provider=${PRESSURE_VESSEL_GRAPHICS_PROVIDER-<unset>}\";"
                                 " echo \"fex_profilestats=${FEX_PROFILESTATS-<unset>}\";"
                                 " echo \"fex_disabletelemetry=${FEX_DISABLETELEMETRY-<unset>}\";"
+                                " echo \"fex_diskcache=${FEX_DISKCACHE-<unset>}\";"
+                                " echo \"mesa_shader_cache_max=${MESA_SHADER_CACHE_MAX_SIZE-<unset>}\";"
                                 " echo \"pv_locales=${PRESSURE_VESSEL_GENERATE_LOCALES-<unset>}\";"
                                 " echo \"proton_xalia=${PROTON_USE_XALIA-<unset>}\";"
                                 " echo \"proton_nvapi=${PROTON_ENABLE_NVAPI-<unset>}\";"
@@ -381,6 +383,8 @@ echo "system_path=${SYSTEM_PATH-<unset>}"
     def test_uma_slr4_and_proton_defaults_and_overrides(self):
         default_values, _, _, _ = self.run_loop()
         self.assertEqual(default_values["fex_disabletelemetry"], "1")
+        self.assertEqual(default_values["fex_diskcache"], "1")
+        self.assertEqual(default_values["mesa_shader_cache_max"], "8G")
         self.assertEqual(default_values["pv_locales"], "0")
         self.assertEqual(default_values["proton_xalia"], "0")
         self.assertEqual(default_values["proton_nvapi"], "0")
@@ -388,16 +392,27 @@ echo "system_path=${SYSTEM_PATH-<unset>}"
 
         overridden, _, _, _ = self.run_loop(extra_env={
             "FEX_DISABLETELEMETRY": "0",
+            "FEX_DISKCACHE": "0",
+            "MESA_SHADER_CACHE_MAX_SIZE": "4G",
             "PRESSURE_VESSEL_GENERATE_LOCALES": "1",
             "PROTON_USE_XALIA": "1",
             "PROTON_ENABLE_NVAPI": "1",
             "VKD3D_CONFIG": "dxr,nodxr12",
         })
         self.assertEqual(overridden["fex_disabletelemetry"], "0")
+        self.assertEqual(overridden["fex_diskcache"], "0")
+        self.assertEqual(overridden["mesa_shader_cache_max"], "4G")
         self.assertEqual(overridden["pv_locales"], "1")
         self.assertEqual(overridden["proton_xalia"], "1")
         self.assertEqual(overridden["proton_nvapi"], "1")
         self.assertEqual(overridden["vkd3d_config"], "dxr,nodxr12,force_host_cached")
+
+        empty_cache, _, _, _ = self.run_loop(extra_env={
+            "FEX_DISKCACHE": "",
+            "MESA_SHADER_CACHE_MAX_SIZE": "",
+        })
+        self.assertEqual(empty_cache["fex_diskcache"], "")
+        self.assertEqual(empty_cache["mesa_shader_cache_max"], "")
 
         # Already present, empty opt-out, no_force_host_cached, and kill switch are respected.
         dedup, _, _, _ = self.run_loop(extra_env={"VKD3D_CONFIG": "dxr,force_host_cached"})

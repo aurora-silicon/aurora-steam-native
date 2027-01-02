@@ -28,6 +28,13 @@ export WINESERVER="$TOOL/files/bin-arm64/wineserver"
 # counters, which allocates per-thread SHM stats and instruments every game by
 # default. Disable it unless the caller opts in with FEX_PROFILESTATS=1.
 export FEX_PROFILESTATS=${FEX_PROFILESTATS-0}
+# Keep FEX's dynamic code disk cache enabled for direct wrapper runs outside
+# Steam's compatibility tool template (caller overrides with FEX_DISKCACHE=0),
+# and raise Mesa's shared FOZ shader cache cap above its 1 GiB default so
+# multi-title AAA shader caches do not evict each other and re-trigger cold
+# pipeline compilation stutters.
+export FEX_DISKCACHE=${FEX_DISKCACHE-1}
+export MESA_SHADER_CACHE_MAX_SIZE=${MESA_SHADER_CACHE_MAX_SIZE-8G}
 # GE configures its Wine library directories and native FEX bridges. Keep its
 # normal CLI/Steam environment and use the session's public graphics drivers.
 exec "$AURORA_USERPAGES_LAUNCHER" 4k /usr/bin/python3 "$TOOL/proton" "$@"
