@@ -163,16 +163,14 @@ Stop the client with `steam -shutdown` (or the Steam menu) rather than killing i
 
 ## Proton
 
-Windows games run through an ARM64 Proton build (for example GE-Proton's
-`aarch64` release), which uses FEX for x86 code. See `proton/README.md` for a
-Wine signal-handling fix that ARM64 Proton currently needs on CPUs that
-implement SME without SVE.
-
-**Contributing Proton/component patches:** The carried `proton/*.patch` queue
-in this repository is frozen pending the 2 January 2027 update and will be
-retired afterward. Open all new Proton, Wine, vkd3d-proton, DXVK and FEX pull
-requests directly in `aurora-silicon/{Proton,wine,vkd3d-proton,dxvk,fex}`
-instead (wired together in `aurora-silicon/Proton` `main` @ `bcef35274d`).
+Windows games run through an ARM64 Aurora Proton build from
+[aurora-silicon/Proton](https://github.com/aurora-silicon/Proton), which builds
+Aurora's Wine, FEX, vkd3d-proton and DXVK trees together. See
+[`proton/README.md`](proton/README.md) for the component repositories and
+[`proton/aurora-proton`](proton/aurora-proton) for the `userpages 4k` runtime
+entry point. Open Proton, Wine, vkd3d-proton, DXVK and FEX pull requests
+directly in `aurora-silicon/{Proton,wine,vkd3d-proton,dxvk,fex}` rather than
+adding patches here.
 
 With Aurora Proton installed, press Play: no launch option, environment
 variable or compatibility setting is needed. Steam would otherwise run Windows

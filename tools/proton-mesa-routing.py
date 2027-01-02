@@ -236,7 +236,7 @@ def main():
     ap.add_argument("mode", choices=("inspect", "audit", "plan", "apply", "rollback"))
     ap.add_argument("--wrapper", required=True)
     ap.add_argument("--expected-sha256")
-    ap.add_argument("--source-lock", default=str(Path(__file__).resolve().parent.parent / "proton/guarded-proton-source-lock.json"))
+    ap.add_argument("--source-lock", help="path to a source-lock JSON file (required for audit)")
     ap.add_argument("--retire-prefix", action="append", default=[])
     ap.add_argument("--record", help="new transaction JSON for apply; existing transaction JSON for rollback")
     args = ap.parse_args()
@@ -249,6 +249,8 @@ def main():
             raise ValueError("current wrapper does not match required expected-sha256")
         running = active_tool_processes(wrapper.parent)
         if args.mode == "audit":
+            if not args.source_lock:
+                raise ValueError("audit mode requires --source-lock")
             lock = json.loads(Path(args.source_lock).read_text())
             rows = []
             for relative, expected in lock["historical_artifact_sha256"].items():
